@@ -1,0 +1,865 @@
+"""Streaming voice agent with tool calling, strict speech policy, and barge-in handling."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import inspect
+import json
+import logging
+import re
+import uuid
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from typing import Any, Protocol, runtime_checkable
+
+from openai import AsyncOpenAI
+
+from app.config import GuardrailSettings, Settings
+from app.models import (
+    ACK_DIAGNOSTIC,
+    ACK_INCIDENT,
+    ACK_MIXED,
+    ACK_SMS,
+    FALLBACK_MESSAGE,
+    MAX_DURATION_MESSAGE,
+    ToolCompletedData,
+    ToolEnvelope,
+    ToolError,
+    ToolStartedData,
+    TranscriptChunkData,
+)
+from app.state import AppState, LiveCall, iso_z, utcnow
+from app.tools import (
+    KNOWN_SERVICE_NAMES,
+    TOOL_NAMES,
+    TOOL_SCHEMAS,
+    ToolRuntime,
+    dispatch_tool,
+)
+from app.twilio_client import RelaySink
+
+logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# LLM streaming interface and OpenAI-compatible implementation
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LLMTextDelta:
+    content: str
+
+
+@dataclass(frozen=True)
+class LLMToolCallDelta:
+    index: int
+    id: str | None = None
+    name: str | None = None
+    arguments_delta: str = ""
+
+
+LLMStreamItem = LLMTextDelta | LLMToolCallDelta
+
+
+@runtime_checkable
+class LLMClient(Protocol):
+    def stream(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncIterator[LLMStreamItem]: ...
+
+
+class OpenAILLMClient:
+    """Thin async streaming adapter around any OpenAI-compatible chat endpoint."""
+
+    def __init__(self, settings: Settings, guardrails: GuardrailSettings) -> None:
+        self._client = AsyncOpenAI(
+            api_key=settings.openai_api_key.get_secret_value(),
+            base_url=settings.llm_base_url,
+            timeout=guardrails.llm_timeout_seconds,
+            max_retries=0,
+        )
+        self.model = settings.llm_model
+
+    async def stream(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> AsyncIterator[LLMStreamItem]:
+        kwargs: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": True,
+        }
+        if tools:
+            kwargs["tools"] = tools
+            kwargs["tool_choice"] = "auto"
+
+        stream = await self._client.chat.completions.create(**kwargs)
+        try:
+            async for chunk in stream:
+                choices = getattr(chunk, "choices", None) or []
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                if delta is None:
+                    continue
+                content = getattr(delta, "content", None)
+                if content:
+                    yield LLMTextDelta(content)
+                for tool_call in getattr(delta, "tool_calls", None) or []:
+                    function = getattr(tool_call, "function", None)
+                    index = getattr(tool_call, "index", 0)
+                    yield LLMToolCallDelta(
+                        index=index if isinstance(index, int) else 0,
+                        id=getattr(tool_call, "id", None),
+                        name=(getattr(function, "name", None) if function is not None else None),
+                        arguments_delta=(
+                            getattr(function, "arguments", None) or ""
+                            if function is not None
+                            else ""
+                        ),
+                    )
+        finally:
+            close = getattr(stream, "close", None)
+            if close is not None:
+                try:
+                    result = close()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:
+                    pass
+
+    async def aclose(self) -> None:
+        try:
+            result = self._client.close()
+            if inspect.isawaitable(result):
+                await result
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Spoken-form sanitization and sentence splitting
+# ---------------------------------------------------------------------------
+
+_EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D\u20E3]+")
+_SENTENCE_END_RE = re.compile(r"[.!?]+(?=\s|$)")
+
+_SERVICE_SPOKEN = {
+    "checkout-api": "checkout A P I",
+    "payments-api": "payments A P I",
+    "search-api": "search A P I",
+    "auth-service": "auth service",
+    "notifications-worker": "notifications worker",
+    "payments-worker": "payments worker",
+    "auth-api": "auth A P I",
+    "postgres-primary": "postgres primary",
+    "cdn-edge": "C D N edge",
+}
+
+_ONES = {
+    0: "zero", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six",
+    7: "seven", 8: "eight", 9: "nine", 10: "ten", 11: "eleven", 12: "twelve",
+    13: "thirteen", 14: "fourteen", 15: "fifteen", 16: "sixteen", 17: "seventeen",
+    18: "eighteen", 19: "nineteen",
+}
+_TENS = {2: "twenty", 3: "thirty", 4: "forty", 5: "fifty", 6: "sixty", 7: "seventy", 8: "eighty", 9: "ninety"}
+
+
+def _below_hundred(number: int) -> str:
+    if number < 20:
+        return _ONES[number]
+    tens, ones = divmod(number, 10)
+    return _TENS[tens] if ones == 0 else f"{_TENS[tens]} {_ONES[ones]}"
+
+
+def _number_to_words(value: str) -> str:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return value
+    if number < 0 or number > 9999:
+        return " ".join(value)
+    if number == 0:
+        return "zero"
+    thousands, remainder = divmod(number, 1000)
+    hundreds, remainder = divmod(remainder, 100)
+    parts: list[str] = []
+    if thousands:
+        parts.extend([_below_hundred(thousands), "thousand"])
+    if hundreds:
+        parts.extend([_ONES[hundreds], "hundred"])
+    if remainder:
+        parts.append(_below_hundred(remainder))
+    return " ".join(parts)
+
+
+def sanitize_spoken(text: str) -> str:
+    """Turn model text into plain spoken English with no markdown, emojis, or raw symbols."""
+
+    if not text:
+        return ""
+
+    cleaned = re.sub(r"```.*?```", " ", text, flags=re.S)
+    cleaned = re.sub(r"`([^`]*)`", r"\1", cleaned)
+    cleaned = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", cleaned)
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", cleaned)
+    cleaned = re.sub(r"https?://\S+|www\.\S+", " ", cleaned, flags=re.I)
+    cleaned = _EMOJI_RE.sub("", cleaned)
+    cleaned = re.sub(r"(?m)^\s{0,3}(?:#{1,6}\s+|[-*+•>]\s+|\d+[.)]\s+)", "", cleaned)
+    cleaned = cleaned.replace("•", " ")
+    cleaned = re.sub(r"[*_`~#>|]+", " ", cleaned)
+
+    for service_name, spoken in _SERVICE_SPOKEN.items():
+        cleaned = re.sub(
+            rf"(?<![A-Za-z0-9-]){re.escape(service_name)}(?![A-Za-z0-9-])",
+            spoken,
+            cleaned,
+            flags=re.I,
+        )
+
+    sev_words = {"1": "one", "2": "two", "3": "three", "4": "four"}
+    cleaned = re.sub(
+        r"\bSEV[- ]?([1-4])\b",
+        lambda m: f"severity {sev_words[m.group(1)]}",
+        cleaned,
+        flags=re.I,
+    )
+    cleaned = re.sub(
+        r"\bINC-([0-9]+)\b",
+        lambda m: f"incident {_number_to_words(m.group(1))}",
+        cleaned,
+        flags=re.I,
+    )
+    cleaned = re.sub(
+        r"\bP([0-9]{2,3})\b",
+        lambda m: f"P {_number_to_words(m.group(1))}",
+        cleaned,
+    )
+    cleaned = re.sub(r"\bms\b", "milliseconds", cleaned)
+    cleaned = cleaned.replace("%", " percent")
+    cleaned = cleaned.replace("&", " and ")
+    cleaned = re.sub(r"\b([A-Z]{2,5})\b", lambda m: " ".join(m.group(1)), cleaned)
+
+    cleaned = re.sub(r"(?<=\w)-(?=\w)", " ", cleaned)
+    cleaned = cleaned.replace("_", " ")
+    cleaned = cleaned.replace("/", " slash ")
+    cleaned = re.sub(r"[\[\]{}()<>\"“”]", " ", cleaned)
+    cleaned = cleaned.replace(":", ",").replace(";", ",")
+    cleaned = re.sub(r"[^\w\s.,?!'’]", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"\s+([,.?!])", r"\1", cleaned)
+    cleaned = re.sub(r"\.{2,}", ".", cleaned)
+    cleaned = re.sub(r",{2,}", ",", cleaned)
+    return cleaned.strip()
+
+
+def _collapse_repeated_text(text: str) -> str:
+    """Collapse a final answer that the model stream delivered twice in one piece."""
+
+    stripped = text.strip()
+    if len(stripped) < 16:
+        return text
+    for split_at in range(8, len(stripped) - 7):
+        left = stripped[:split_at].strip()
+        right = stripped[split_at:].strip()
+        if left and left == right:
+            return left
+    return text
+
+
+def split_spoken_sentences(text: str) -> list[str]:
+    """Sanitize text and split it into complete, punctuated sentences."""
+
+    cleaned = sanitize_spoken(text)
+    if not cleaned:
+        return []
+    sentences: list[str] = []
+    start = 0
+    for match in _SENTENCE_END_RE.finditer(cleaned):
+        piece = cleaned[start:match.end()].strip()
+        if piece:
+            sentences.append(piece)
+        start = match.end()
+    tail = cleaned[start:].strip()
+    if tail:
+        if not re.search(r"[.!?]$", tail):
+            tail += "."
+        sentences.append(tail)
+    return sentences
+
+
+# ---------------------------------------------------------------------------
+# Turn runtime
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _ToolCall:
+    id: str
+    name: str
+    arguments: str
+
+
+@dataclass
+class ActiveTurn:
+    turn_id: str
+    live: LiveCall
+    relay: RelaySink
+    task: asyncio.Task[Any] | None = None
+    base_len: int = 0  # index of the current caller message in live.history
+    working_messages: list[dict[str, Any]] = field(default_factory=list)
+    live_message_added: bool = False
+    live_message_index: int = -1
+    spoken_text: str = ""
+    sentences_spoken: int = 0
+    ack_sent: bool = False
+    agent_spoke: bool = False
+    last_sent: bool = False
+    finished: bool = False
+    interrupted: bool = False
+    cancel_reason: str | None = None
+    interrupt_utterance: str | None = None
+    inflight_tool: asyncio.Task[Any] | None = None
+    tool_call_count: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Voice agent
+# ---------------------------------------------------------------------------
+
+
+class VoiceAgent:
+    def __init__(
+        self,
+        *,
+        state: AppState,
+        gateway: Any,
+        llm: LLMClient,
+        guardrails: GuardrailSettings,
+    ) -> None:
+        self.state = state
+        self.gateway = gateway
+        self.llm = llm
+        self.guardrails = guardrails
+
+    # ----- turn lifecycle ----------------------------------------------------
+
+    def start_turn(
+        self,
+        live: LiveCall,
+        prompt: str,
+        relay: RelaySink,
+        *,
+        turn_id: str | None = None,
+    ) -> ActiveTurn:
+        active = live.active_turn
+        if (
+            active is not None
+            and not active.finished
+            and active.task is not None
+            and not active.task.done()
+        ):
+            raise RuntimeError("A voice turn is already active for this call.")
+
+        turn = ActiveTurn(
+            turn_id=turn_id or str(uuid.uuid4()),
+            live=live,
+            relay=relay,
+        )
+        turn.base_len = len(live.history)
+        live.history.append({"role": "user", "content": prompt})
+        live.active_turn = turn
+        turn.task = asyncio.create_task(
+            self._run_turn_wrapper(turn, prompt),
+            name=f"voice-turn-{turn.turn_id[:8]}",
+        )
+        return turn
+
+    async def interrupt(self, live: LiveCall, utterance: str | None = None) -> bool:
+        """Cancel the active turn as a barge-in and truncate remembered speech."""
+
+        turn = live.active_turn
+        if (
+            turn is None
+            or turn.finished
+            or turn.last_sent
+            or turn.task is None
+            or turn.task.done()
+        ):
+            return False
+
+        turn.interrupted = True
+        turn.cancel_reason = "interrupt"
+        turn.interrupt_utterance = utterance
+        turn.task.cancel()
+        try:
+            await turn.task
+        except (asyncio.CancelledError, Exception):
+            pass
+        if live.active_turn is turn:
+            live.active_turn = None
+        return True
+
+    async def cancel(self, live: LiveCall, reason: str) -> None:
+        """Hard-cancel the active turn for hangup, timer expiry, or shutdown."""
+
+        turn = live.active_turn
+        if turn is None:
+            return
+        if turn.task is not None and not turn.task.done():
+            turn.cancel_reason = reason
+            turn.task.cancel()
+            try:
+                await turn.task
+            except (asyncio.CancelledError, Exception):
+                pass
+        if live.active_turn is turn:
+            live.active_turn = None
+
+    async def wait_for_idle(self, live: LiveCall) -> None:
+        """Wait for a finished/last-sent turn's cleanup before starting a new turn."""
+
+        turn = live.active_turn
+        if turn is None or turn.task is None or turn.task.done():
+            return
+        if turn.finished or turn.last_sent:
+            try:
+                await turn.task
+            except (asyncio.CancelledError, Exception):
+                pass
+
+    async def _run_turn_wrapper(self, turn: ActiveTurn, prompt: str) -> None:
+        live = turn.live
+        try:
+            await self._run_turn(turn, prompt)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Voice turn %s failed unexpectedly", turn.turn_id)
+            if not turn.finished and not turn.interrupted and not turn.last_sent:
+                try:
+                    await self._send_fallback(turn)
+                except Exception:
+                    logger.exception("Fallback failed for turn %s", turn.turn_id)
+        finally:
+            if live.active_turn is turn:
+                live.active_turn = None
+
+    async def _run_turn(self, turn: ActiveTurn, prompt: str) -> None:
+        del prompt  # The caller message is already in history.
+        try:
+            await self._run_loop(turn)
+        except asyncio.CancelledError:
+            await self._on_cancelled(turn)
+        finally:
+            turn.finished = True
+
+    async def _on_cancelled(self, turn: ActiveTurn) -> None:
+        inner = turn.inflight_tool
+        if turn.cancel_reason == "interrupt":
+            if inner is not None:
+                try:
+                    await inner
+                except (asyncio.CancelledError, Exception):
+                    pass
+                turn.inflight_tool = None
+            await self._finalize_interrupt(turn)
+        else:
+            if inner is not None and not inner.done():
+                inner.cancel()
+                try:
+                    await inner
+                except (asyncio.CancelledError, Exception):
+                    pass
+            turn.inflight_tool = None
+            if turn.live_message_added and turn.live_message_index >= 0:
+                del turn.live.history[turn.live_message_index:]
+            logger.info(
+                "Turn %s canceled for %s (%s)",
+                turn.turn_id,
+                turn.live.provider_call_sid,
+                turn.cancel_reason or "shutdown",
+            )
+
+    async def _finalize_interrupt(self, turn: ActiveTurn) -> None:
+        live = turn.live
+        utterance = turn.interrupt_utterance
+        heard = (utterance if utterance is not None else turn.spoken_text).strip()
+
+        # Barge-in contract: the last assistant message in history contains only
+        # what the caller actually heard before the interrupt.
+        if turn.live_message_added and turn.live_message_index >= 0:
+            if heard:
+                live.history[turn.live_message_index]["content"] = heard
+            else:
+                del live.history[turn.live_message_index:]
+            turn.spoken_text = heard
+        elif heard and turn.agent_spoke:
+            live.history.append({"role": "assistant", "content": heard})
+            turn.spoken_text = heard
+
+        logger.info(
+            "Interrupted call %s turn %s; heard=%r",
+            live.provider_call_sid,
+            turn.turn_id,
+            heard[:200],
+        )
+
+        if turn.agent_spoke and not turn.last_sent:
+            await self.state.broadcast(
+                "transcript.chunk",
+                TranscriptChunkData(
+                    call_id=live.call_id,
+                    turn_id=turn.turn_id,
+                    role="agent",
+                    text="",
+                    final=True,
+                    interrupted=True,
+                ),
+            )
+
+    # ----- main tool loop ----------------------------------------------------
+
+    async def _run_loop(self, turn: ActiveTurn) -> None:
+        runtime = ToolRuntime(state=self.state, gateway=self.gateway, call_id=turn.live.call_id)
+        tool_rounds = 0
+
+        while True:
+            offer_tools = tool_rounds < self.guardrails.max_tool_rounds
+            try:
+                content, tool_calls = await self._collect_completion(turn, offer_tools=offer_tools)
+            except (TimeoutError, Exception) as exc:
+                logger.warning(
+                    "LLM completion failed for turn %s: %s",
+                    turn.turn_id,
+                    type(exc).__name__,
+                )
+                await self._send_fallback(turn)
+                return
+
+            if tool_calls and offer_tools:
+                tool_rounds += 1
+                await self._execute_tool_round(turn, tool_calls, runtime)
+                continue
+
+            if tool_calls and not offer_tools:
+                logger.warning("Tool calls returned after tool rounds ended; using fallback")
+                await self._send_fallback(turn)
+                return
+
+            final_spoken = await self._speak_final(turn, content)
+            if not final_spoken:
+                await self._send_fallback(turn)
+                return
+
+            self._commit_turn(turn, assistant_final=final_spoken)
+            return
+
+    async def _collect_completion(
+        self, turn: ActiveTurn, *, offer_tools: bool
+    ) -> tuple[str, list[_ToolCall]]:
+        messages = await self._build_llm_messages(turn)
+        tools = TOOL_SCHEMAS if offer_tools else None
+        iterator: AsyncIterator[LLMStreamItem] | None = None
+        content_parts: list[str] = []
+        pending: dict[int, dict[str, str]] = {}
+
+        try:
+            iterator = self.llm.stream(messages, tools)
+            async with asyncio.timeout(self.guardrails.llm_timeout_seconds):
+                async for item in iterator:
+                    if isinstance(item, LLMTextDelta):
+                        if item.content:
+                            content_parts.append(item.content)
+                    elif isinstance(item, LLMToolCallDelta):
+                        index = item.index if isinstance(item.index, int) and item.index >= 0 else len(pending)
+                        entry = pending.setdefault(index, {"id": "", "name": "", "arguments": ""})
+                        if item.id:
+                            entry["id"] = item.id
+                        if item.name:
+                            entry["name"] += item.name
+                        if item.arguments_delta:
+                            entry["arguments"] += item.arguments_delta
+        finally:
+            if iterator is not None:
+                aclose = getattr(iterator, "aclose", None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except (asyncio.CancelledError, Exception):
+                        pass
+
+        tool_calls: list[_ToolCall] = []
+        for index in sorted(pending):
+            entry = pending[index]
+            tool_calls.append(
+                _ToolCall(
+                    id=entry["id"] or f"call_{uuid.uuid4().hex[:16]}",
+                    name=entry["name"].strip(),
+                    arguments=entry["arguments"],
+                )
+            )
+        return "".join(content_parts), tool_calls
+
+    async def _execute_tool_round(
+        self,
+        turn: ActiveTurn,
+        tool_calls: list[_ToolCall],
+        runtime: ToolRuntime,
+    ) -> None:
+        ack = await self._maybe_ack(turn, tool_calls)
+        tool_messages: list[dict[str, Any]] = []
+
+        for tool_call in tool_calls:
+            inner = asyncio.create_task(
+                self._run_tool_call(turn, tool_call, runtime),
+                name=f"tool-{tool_call.name or 'unknown'}-{tool_call.id[:8]}",
+            )
+            turn.inflight_tool = inner
+            try:
+                envelope = await asyncio.shield(inner)
+            except asyncio.CancelledError:
+                # _on_cancelled awaits or cancels this inner task and clears it.
+                raise
+            finally:
+                if inner.done() and turn.inflight_tool is inner:
+                    turn.inflight_tool = None
+
+            tool_messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": json.dumps(
+                        envelope.model_dump(mode="json", exclude_none=True),
+                        separators=(",", ":"),
+                    ),
+                }
+            )
+
+        assistant_tool_message = {
+            "role": "assistant",
+            "content": ack,
+            "tool_calls": [
+                {
+                    "id": tool_call.id,
+                    "type": "function",
+                    "function": {
+                        "name": tool_call.name,
+                        "arguments": tool_call.arguments,
+                    },
+                }
+                for tool_call in tool_calls
+            ],
+        }
+        turn.working_messages.append(assistant_tool_message)
+        turn.working_messages.extend(tool_messages)
+
+    async def _maybe_ack(self, turn: ActiveTurn, tool_calls: list[_ToolCall]) -> str | None:
+        if turn.ack_sent or turn.agent_spoke:
+            return None
+        recognized = {tool_call.name for tool_call in tool_calls if tool_call.name in TOOL_NAMES}
+        if not recognized:
+            return None
+
+        if recognized == {"run_service_diagnostic"}:
+            ack = ACK_DIAGNOSTIC
+        elif recognized == {"create_or_update_incident"}:
+            ack = ACK_INCIDENT
+        elif recognized == {"send_sms_summary"}:
+            ack = ACK_SMS
+        else:
+            ack = ACK_MIXED
+
+        turn.ack_sent = True
+        await self._emit_agent_sentence(turn, ack, last=False)
+        return ack
+
+    async def _run_tool_call(
+        self,
+        turn: ActiveTurn,
+        tool_call: _ToolCall,
+        runtime: ToolRuntime,
+    ) -> ToolEnvelope:
+        arguments = _arguments_object(tool_call.arguments)
+        await self.state.broadcast(
+            "tool.started",
+            ToolStartedData(
+                call_id=turn.live.call_id,
+                turn_id=turn.turn_id,
+                tool_call_id=tool_call.id,
+                name=tool_call.name,
+                arguments=arguments,
+            ),
+        )
+
+        if turn.tool_call_count >= self.guardrails.max_tool_calls_per_turn:
+            envelope = ToolEnvelope(
+                ok=False,
+                error=ToolError(
+                    code="tool_limit_exceeded",
+                    message="Tool call limit reached for this turn.",
+                ),
+            )
+        else:
+            turn.tool_call_count += 1
+            envelope = await dispatch_tool(tool_call.name, tool_call.arguments, runtime)
+
+        await self.state.broadcast(
+            "tool.completed",
+            ToolCompletedData(
+                call_id=turn.live.call_id,
+                turn_id=turn.turn_id,
+                tool_call_id=tool_call.id,
+                name=tool_call.name,
+                ok=envelope.ok,
+                result=envelope.result,
+                error=envelope.error,
+            ),
+        )
+        return envelope
+
+    # ----- speech emission and history --------------------------------------
+
+    async def _emit_agent_sentence(self, turn: ActiveTurn, sentence: str, *, last: bool) -> None:
+        if turn.interrupted:
+            raise asyncio.CancelledError
+        await turn.relay.send_text(sentence, last)
+        turn.spoken_text = f"{turn.spoken_text} {sentence}".strip()
+        turn.sentences_spoken += 1
+        turn.agent_spoke = True
+        if last:
+            turn.last_sent = True
+
+        if not turn.live_message_added:
+            turn.live.history.append({"role": "assistant", "content": ""})
+            turn.live_message_added = True
+            turn.live_message_index = len(turn.live.history) - 1
+        if turn.live_message_index >= 0:
+            turn.live.history[turn.live_message_index]["content"] = turn.spoken_text
+
+        await self.state.broadcast(
+            "transcript.chunk",
+            TranscriptChunkData(
+                call_id=turn.live.call_id,
+                turn_id=turn.turn_id,
+                role="agent",
+                text=sentence,
+                final=last,
+                interrupted=False,
+            ),
+        )
+
+    async def _speak_final(self, turn: ActiveTurn, content: str) -> str | None:
+        sentences = split_spoken_sentences(_collapse_repeated_text(content))
+        remaining = self.guardrails.max_spoken_sentences - turn.sentences_spoken
+        if not sentences or remaining <= 0:
+            return None
+        selected: list[str] = []
+        seen: set[str] = set()
+        for sentence in sentences:
+            key = re.sub(r"[^a-z0-9]+", " ", sentence.lower()).strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            selected.append(sentence)
+            if len(selected) >= remaining:
+                break
+        if not selected:
+            return None
+        for index, sentence in enumerate(selected):
+            await self._emit_agent_sentence(
+                turn,
+                sentence,
+                last=(index == len(selected) - 1),
+            )
+        return " ".join(selected)
+
+    async def _send_fallback(self, turn: ActiveTurn) -> None:
+        if turn.last_sent or turn.finished:
+            return
+        await self._emit_agent_sentence(turn, FALLBACK_MESSAGE, last=True)
+        self._commit_turn(turn, assistant_final=FALLBACK_MESSAGE)
+
+    def _commit_turn(
+        self,
+        turn: ActiveTurn,
+        *,
+        assistant_final: str,
+        working_messages: list[dict[str, Any]] | None = None,
+    ) -> None:
+        live = turn.live
+        del live.history[turn.base_len + 1 :]
+        live.history.extend(turn.working_messages if working_messages is None else working_messages)
+        live.history.append({"role": "assistant", "content": assistant_final})
+
+    # ----- prompt construction ----------------------------------------------
+
+    async def _build_llm_messages(self, turn: ActiveTurn) -> list[dict[str, Any]]:
+        system_prompt = await self._build_system_prompt(turn.live)
+        messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for message in turn.live.history[: turn.base_len + 1]:
+            messages.append(copy.deepcopy(message))
+        for message in turn.working_messages:
+            messages.append(copy.deepcopy(message))
+        return messages
+
+    async def _build_system_prompt(self, live: LiveCall) -> str:
+        incidents = await self.state.list_incidents()
+        lines: list[str] = []
+        if incidents:
+            for incident in incidents[:10]:
+                lines.append(
+                    f"{incident.id} | {incident.service_name} | {incident.severity} | "
+                    f"{incident.status} | {incident.title}"
+                )
+        incidents_text = "\n".join(lines) if lines else "None."
+        caller_number = live.caller_number or "unknown"
+        service_names = ", ".join(KNOWN_SERVICE_NAMES)
+
+        return f"""You are SignalRoom, a calm voice incident and operations commander on a live phone call.
+
+SPOKEN REPLY FORMAT (read by TTS):
+- Reply in at most two short sentences, ideally 20 words or fewer each.
+- If you use a tool, your final answer must be one sentence, because the server has already sent a short acknowledgment.
+- Return only plain spoken English. Never use markdown, asterisks, bullets, numbered lists, code blocks, URLs, or emojis.
+- Spell out acronyms and symbols that are hard for TTS to read: API as A P I, SMS as S M S, SEV1 as severity one, P95 as P ninety five, INC-001 as incident one, ms as milliseconds, % as percent.
+- When you need a tool, emit only the tool call with no spoken preamble. The server sends the acknowledgment before running it.
+
+TOOL ARGUMENT FORMAT (stored as text, not read by TTS):
+- In tool arguments, write compact engineering notation with digits and symbols, not spelled-out words. This applies to incident title and summary and to the SMS message.
+- Use forms like 3,120 ms, 81.2%, v5.2, INC-001, SEV2, and auth-api.
+- Never write numbers, units, versions, or IDs as words in tool arguments. For example, do not write "three thousand one hundred twenty milliseconds" or "eighty one point two percent".
+- Keep the TTS rules above for the spoken reply only. Spoken replies must not use raw symbols or digits that are hard to hear.
+
+TOOL RULES:
+- Use run_service_diagnostic for service health. Never invent status, latency, error rate, or deploy details.
+- Use exact lowercase service names from this list: {service_names}. If a name is not recognized, say so briefly and offer a known service.
+- Use create_or_update_incident to open or update the service's active incident. Use only incident IDs returned by tools or shown under Active incidents.
+- Use send_sms_summary only with an existing incident ID and a plain-text message. The caller number for SMS is {caller_number}. Use it when the caller says "text me" or "send me a summary". If it is unknown, ask for an E.164 number.
+- If a tool fails, explain the failure in one short sentence and do not retry the same failing call in a loop.
+
+SYSTEM CONTEXT:
+Call ID: {live.call_id}
+Call direction: {live.direction}
+Caller number for SMS: {caller_number}
+Current UTC time: {iso_z(utcnow())}
+Active and recent incidents:
+{incidents_text}
+"""
+
+
+def _arguments_object(raw: str | dict[str, Any] | Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}

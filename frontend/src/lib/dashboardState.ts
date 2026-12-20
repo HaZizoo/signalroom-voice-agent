@@ -1,0 +1,152 @@
+import type {
+  CallRecord,
+  Incident,
+  SmsUpdated,
+  ToolCompleted,
+  ToolEntry,
+  ToolStarted,
+  TranscriptChunk,
+  TranscriptEntry,
+  TranscriptMessageEntry,
+} from '../types';
+
+export interface SmsLogEntry {
+  id: string;
+  sms: SmsUpdated;
+}
+
+const MAX_TRANSCRIPT_ENTRIES = 300;
+const MAX_SMS_ENTRIES = 100;
+
+function makeId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function timeValue(value: string): number {
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? 0 : parsed;
+}
+
+export function sortCalls(calls: CallRecord[]): CallRecord[] {
+  return [...calls].sort((a, b) => timeValue(b.started_at) - timeValue(a.started_at));
+}
+
+export function sortIncidents(incidents: Incident[]): Incident[] {
+  return [...incidents].sort((a, b) => timeValue(b.updated_at) - timeValue(a.updated_at));
+}
+
+export function upsertCall(calls: CallRecord[], call: CallRecord): CallRecord[] {
+  const exists = calls.some((item) => item.id === call.id);
+  const next = exists
+    ? calls.map((item) => (item.id === call.id ? call : item))
+    : [call, ...calls];
+  return sortCalls(next).slice(0, 100);
+}
+
+export function upsertIncident(incidents: Incident[], incident: Incident): Incident[] {
+  const exists = incidents.some((item) => item.id === incident.id);
+  const next = exists
+    ? incidents.map((item) => (item.id === incident.id ? incident : item))
+    : [incident, ...incidents];
+  return sortIncidents(next);
+}
+
+export function addSms(entries: SmsLogEntry[], sms: SmsUpdated): SmsLogEntry[] {
+  return [{ id: makeId(), sms }, ...entries].slice(0, MAX_SMS_ENTRIES);
+}
+
+export function applyTranscript(entries: TranscriptEntry[], chunk: TranscriptChunk): TranscriptEntry[] {
+  const interrupted = chunk.interrupted;
+  const text = interrupted ? chunk.text.trim() || '[Interrupted]' : chunk.text;
+  const last = entries[entries.length - 1];
+
+  if (
+    !interrupted &&
+    last !== undefined &&
+    last.kind === 'message' &&
+    last.callId === chunk.call_id &&
+    last.turnId === chunk.turn_id &&
+    last.role === chunk.role &&
+    !last.final
+  ) {
+    const merged: TranscriptMessageEntry = {
+      ...last,
+      text: last.role === 'agent' ? `${last.text} ${text}`.trim() : text,
+      final: chunk.final,
+      interrupted: false,
+    };
+    return [...entries.slice(0, -1), merged].slice(-MAX_TRANSCRIPT_ENTRIES);
+  }
+
+  const entry: TranscriptMessageEntry = {
+    kind: 'message',
+    id: makeId(),
+    callId: chunk.call_id,
+    turnId: chunk.turn_id,
+    role: chunk.role,
+    text,
+    final: chunk.final,
+    interrupted,
+  };
+  return [...entries, entry].slice(-MAX_TRANSCRIPT_ENTRIES);
+}
+
+export function applyToolStarted(entries: TranscriptEntry[], started: ToolStarted): TranscriptEntry[] {
+  const entry: ToolEntry = {
+    kind: 'tool',
+    id: makeId(),
+    callId: started.call_id,
+    turnId: started.turn_id,
+    toolCallId: started.tool_call_id,
+    name: started.name,
+    arguments: started.arguments ?? {},
+    status: 'running',
+    result: null,
+    error: null,
+  };
+  return [...entries, entry].slice(-MAX_TRANSCRIPT_ENTRIES);
+}
+
+export function applyToolCompleted(
+  entries: TranscriptEntry[],
+  completed: ToolCompleted,
+): TranscriptEntry[] {
+  let found = false;
+  const updated = entries.map((entry) => {
+    if (
+      entry.kind !== 'tool' ||
+      entry.callId !== completed.call_id ||
+      entry.toolCallId !== completed.tool_call_id
+    ) {
+      return entry;
+    }
+    found = true;
+    return {
+      ...entry,
+      status: completed.ok ? ('success' as const) : ('error' as const),
+      result: completed.result,
+      error: completed.error,
+    };
+  });
+
+  if (found) {
+    return updated;
+  }
+
+  const fallback: ToolEntry = {
+    kind: 'tool',
+    id: makeId(),
+    callId: completed.call_id,
+    turnId: completed.turn_id,
+    toolCallId: completed.tool_call_id,
+    name: completed.name,
+    arguments: {},
+    status: completed.ok ? 'success' : 'error',
+    result: completed.result,
+    error: completed.error,
+  };
+  return [...updated, fallback].slice(-MAX_TRANSCRIPT_ENTRIES);
+}

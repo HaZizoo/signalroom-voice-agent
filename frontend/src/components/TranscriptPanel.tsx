@@ -1,0 +1,177 @@
+import { useEffect, useRef } from 'react';
+import type { ToolEntry, TranscriptEntry } from '../types';
+import { formatMetric, formatPercent, severityLabel } from '../lib/format';
+
+interface TranscriptPanelProps {
+  entries: TranscriptEntry[];
+}
+
+function summarizeArguments(entry: ToolEntry): string {
+  const pairs = Object.entries(entry.arguments);
+  if (pairs.length === 0) return 'No arguments';
+  return pairs
+    .map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`)
+    .join(' · ');
+}
+
+function summarizeResult(entry: ToolEntry): string {
+  if (entry.status === 'running') return 'Running…';
+  if (entry.error) return `${entry.error.code}: ${entry.error.message}`;
+  const result = entry.result;
+  if (!result) return entry.status === 'success' ? 'Completed.' : 'Failed.';
+
+  switch (entry.name) {
+    case 'run_service_diagnostic': {
+      const service = String(result.service_name ?? 'service');
+      const status = String(result.status ?? 'unknown');
+      const latency = formatMetric(result.latency_ms, 'ms');
+      const errorRate = formatPercent(result.error_rate);
+      const deploy =
+        typeof result.recent_deploy === 'object' && result.recent_deploy !== null
+          ? (result.recent_deploy as Record<string, unknown>).version
+          : null;
+      const deployText = typeof deploy === 'string' ? `, deploy ${deploy}` : '';
+      return `${service} is ${status}. Latency ${latency}, error rate ${errorRate}${deployText}.`;
+    }
+    case 'create_or_update_incident': {
+      const severity = String(result.severity ?? '');
+      const label = ['sev1', 'sev2', 'sev3', 'sev4'].includes(severity)
+        ? severityLabel(severity as 'sev1' | 'sev2' | 'sev3' | 'sev4')
+        : severity;
+      return `${String(result.id ?? '')} ${label} ${String(result.status ?? '')} for ${String(result.service_name ?? '')}.`;
+    }
+    case 'send_sms_summary':
+      return `${String(result.status ?? '')} to ${String(result.to_number ?? '')} · ${String(result.provider_message_sid ?? '')}.`;
+    default:
+      return JSON.stringify(result);
+  }
+}
+
+function ToolCard({ entry }: { entry: ToolEntry }) {
+  const running = entry.status === 'running';
+  const succeeded = entry.status === 'success';
+
+  return (
+    <div
+      className={`rounded-lg border px-3 py-2.5 text-xs ${
+        running
+          ? 'border-cyan-500/40 bg-cyan-500/5'
+          : succeeded
+            ? 'border-emerald-500/30 bg-emerald-500/5'
+            : 'border-rose-500/40 bg-rose-500/5'
+      }`}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] uppercase text-slate-300">
+          Tool
+        </span>
+        <span className="font-mono font-semibold text-slate-100">{entry.name}</span>
+        <span
+          className={`ml-auto inline-flex items-center gap-1.5 font-mono text-[10px] uppercase ${
+            running ? 'text-cyan-300' : succeeded ? 'text-emerald-300' : 'text-rose-300'
+          }`}
+        >
+          <span
+            className={`h-1.5 w-1.5 rounded-full ${
+              running ? 'animate-pulse bg-cyan-400' : succeeded ? 'bg-emerald-400' : 'bg-rose-400'
+            }`}
+          />
+          {running ? 'Running' : succeeded ? 'Completed' : 'Failed'}
+        </span>
+      </div>
+      <p className="mt-1.5 break-words font-mono text-[11px] leading-relaxed text-slate-400">
+        {summarizeArguments(entry)}
+      </p>
+      <p
+        className={`mt-1 break-words text-[11px] leading-relaxed ${
+          running ? 'text-slate-400' : succeeded ? 'text-emerald-100' : 'text-rose-200'
+        }`}
+      >
+        {summarizeResult(entry)}
+      </p>
+    </div>
+  );
+}
+
+export function TranscriptPanel({ entries }: TranscriptPanelProps) {
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ block: 'end' });
+  }, [entries]);
+
+  return (
+    <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60 shadow-lg shadow-black/20">
+      <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
+        <h2 className="text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
+          Live Transcript &amp; Tool Activity
+        </h2>
+        <span className="rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+          {entries.length} events
+        </span>
+      </div>
+
+      <div className="max-h-[520px] min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 lg:max-h-none">
+        {entries.length === 0 ? (
+          <p className="text-xs text-slate-500">
+            Waiting for call activity. Transcripts and tool calls appear here in real time.
+          </p>
+        ) : (
+          entries.map((entry) => {
+            if (entry.kind === 'tool') {
+              return <ToolCard key={entry.id} entry={entry} />;
+            }
+
+            const isCaller = entry.role === 'caller';
+            const interrupted = entry.interrupted;
+
+            return (
+              <div
+                key={entry.id}
+                className={`rounded-lg border px-3 py-2.5 ${
+                  interrupted
+                    ? 'border-amber-400/50 bg-amber-400/10'
+                    : isCaller
+                      ? 'border-cyan-500/25 bg-cyan-500/5'
+                      : 'border-emerald-500/25 bg-emerald-500/5'
+                }`}
+              >
+                <div className="mb-1 flex items-center gap-2 text-[10px] uppercase tracking-[0.14em]">
+                  <span
+                    className={
+                      interrupted
+                        ? 'font-semibold text-amber-300'
+                        : isCaller
+                          ? 'font-semibold text-cyan-300'
+                          : 'font-semibold text-emerald-300'
+                    }
+                  >
+                    {isCaller ? 'Caller' : 'SignalRoom'}
+                  </span>
+                  {interrupted && (
+                    <span className="rounded border border-amber-400/50 bg-amber-400/15 px-1.5 py-0.5 font-mono text-[10px] normal-case text-amber-200">
+                      [Interrupted]
+                    </span>
+                  )}
+                  {!entry.final && !interrupted && (
+                    <span className="font-mono text-[10px] normal-case text-slate-500">
+                      streaming
+                    </span>
+                  )}
+                </div>
+                <p
+                  className={`whitespace-pre-wrap break-words text-sm leading-relaxed ${
+                    interrupted ? 'italic text-amber-200' : 'text-slate-100'
+                  }`}
+                >
+                  {entry.text}
+                </p>
+              </div>
+            );
+          })
+        )}
+        <div ref={bottomRef} />
+      </div>
+    </section>
+  );
+}
