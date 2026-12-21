@@ -265,7 +265,11 @@ def create_app(
         await websocket.accept()
         await state.dashboard.connect(websocket)
         try:
-            await state.dashboard.send_event(websocket, "snapshot", await state.snapshot())
+            await state.dashboard.send_event(
+                websocket,
+                "snapshot",
+                await state.snapshot(twilio_mock_mode=settings.twilio_mock_mode),
+            )
             while True:
                 await websocket.receive_text()  # Inbound messages are ignored.
         except WebSocketDisconnect:

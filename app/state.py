@@ -667,10 +667,14 @@ class AppState:
     async def broadcast(self, event_type: DashboardEventType, data: Any) -> None:
         await self.dashboard.broadcast(event_type, data)
 
-    async def snapshot(self) -> SnapshotData:
+    async def snapshot(self, *, twilio_mock_mode: bool) -> SnapshotData:
         calls = await self.list_calls(100)
         incidents = await self.list_incidents()
-        return SnapshotData(calls=calls, incidents=incidents)
+        return SnapshotData(
+            calls=calls,
+            incidents=incidents,
+            twilio_mock_mode=twilio_mock_mode,
+        )
 
     # ----- background tasks and shutdown ------------------------------------
 

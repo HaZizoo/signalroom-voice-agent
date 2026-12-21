@@ -69,7 +69,7 @@ Guardrail defaults live in `GuardrailSettings` in `app/config.py`. They are not 
 | `outbound_rate_limit` | `3` accepted outbound call attempts |
 | `outbound_rate_window_seconds` | `600` |
 | `llm_timeout_seconds` | `15` per LLM completion |
-| `max_tool_rounds` | `2` |
+| `max_tool_rounds` | `5` |
 | `max_tool_calls_per_turn` | `6` |
 | `max_spoken_sentences` | `2` per caller turn, acknowledgment included |
 
@@ -323,7 +323,7 @@ On connect, accept and immediately send a `snapshot`. No inbound messages are re
 
 | `type` | `data` |
 | --- | --- |
-| `snapshot` | `{"calls": CallRecord[], "incidents": Incident[]}`. Calls are newest 100 by `started_at`; incidents are newest `updated_at` first. |
+| `snapshot` | `{"calls": CallRecord[], "incidents": Incident[], "twilio_mock_mode": bool}`. Calls are newest 100 by `started_at`; incidents are newest `updated_at` first. |
 | `call.updated` | `CallRecord`, after commit. |
 | `transcript.chunk` | `{"call_id": str, "turn_id": str, "role": "caller" \| "agent", "text": str, "final": bool, "interrupted": bool}`. |
 | `tool.started` | `{"call_id": str, "turn_id": str, "tool_call_id": str, "name": str, "arguments": object}`. |
@@ -376,11 +376,11 @@ System context includes call ID, caller number, call direction, current UTC time
 
 A turn starts at a final `prompt` and has one UUID4 `turn_id`. The caller chunk is broadcast first.
 
-1. Call the LLM with the three tool schemas. At most three completions and two tool rounds occur per turn: initial completion, optional completion after tool round 1, and final completion after tool round 2 or without tools. The final completion is requested without tools. At most six tool calls execute per turn; each call beyond that gets `tool_limit_exceeded` without execution.
+1. Call the LLM with the three tool schemas. Up to five tool rounds occur per turn, so one turn can chain `run_service_diagnostic`, `create_or_update_incident`, `send_sms_summary`, and a spoken summary. After the fifth tool round, the next completion is requested with `tool_choice="none"` and a short instruction to give a spoken summary. If a provider returns `BadRequestError` or `tool_use_failed`, retry once with `tool_choice="none"`; if that produces no content, speak a one-sentence summary built from completed tool results. Use the fallback in section 7.5 only when no speakable summary is available. At most six tool calls execute per turn; each call beyond that gets `tool_limit_exceeded` without execution.
 2. Execute requested tools sequentially in the order received. Recognize only the three tool names. Unknown names and invalid arguments become tool error envelopes. Tool exceptions become `tool_error`.
 3. Before the first recognized tool call executes, send exactly one acknowledgment for the whole turn. Choose by recognized names in that first batch: only diagnostic → `ACK_DIAGNOSTIC`; only incident → `ACK_INCIDENT`; only SMS → `ACK_SMS`; any mix → `ACK_MIXED`. If no name is recognized, send no acknowledgment.
 4. Content in any completion that contains tool calls is discarded and never spoken.
-5. When a completion contains no tool calls, its content is the final answer. If no content survives sanitization, use the fallback path in section 7.5.
+5. When a completion contains no tool calls, its content is the final answer. When tool rounds are exhausted, returned tool calls are ignored and the content, or a one-sentence summary built from completed tool results, is spoken. If no content survives sanitization, use the fallback path in section 7.5.
 6. Append normal messages to in-memory history only when the turn completes. On interrupt, roll back every message added by that turn; persisted tool side effects remain. On LLM timeout, keep the caller prompt and append the fallback as the assistant message.
 
 LLM calls use streaming chat completions. Accumulate streamed tool-call deltas into complete calls before validation. Each completion has a hard 15-second deadline from start through stream end and no automatic retries.
@@ -407,7 +407,7 @@ An interrupt after a turn has already sent `last=true` is ignored.
 
 ### 7.5 LLM timeout, provider failure, and empty output
 
-The same fallback applies to a 15-second LLM deadline, an LLM provider exception, an invalid stream, or a final answer with no speakable sentence.
+The same fallback applies to a 15-second LLM deadline, an LLM provider exception (after the `BadRequestError` / `tool_use_failed` tool-free retry in section 7.3), an invalid stream, or a final answer with no speakable sentence.
 
 1. Cancel and close the LLM stream. Start no further LLM or tool call for that turn.
 2. Discard any buffered sentence that was not sent.
@@ -421,7 +421,7 @@ Do not include provider error text, stack traces, or secrets in speech, dashboar
 - **Call duration:** Each voice call has a timer of 240 seconds starting at `setup`. When it fires, immediately cancel the active turn and any in-flight tool work, send `MAX_DURATION_MESSAGE` with `last=true`, send `{"type":"end"}`, close the WebSocket with `1000`, set `status="completed"`, `end_reason="max_duration"`, `ended_at=now`, commit, and broadcast `call.updated`. Disable the hangup handler from overwriting this result. Real outbound creation also passes `time_limit=240` to Twilio.
 - **Outbound rate limit:** At most three accepted attempts per exact E.164 number in a rolling 600-second window. Hold a lock while checking and recording the attempt. On block, return `429` with `Retry-After: <whole seconds, minimum 1>` and code `outbound_rate_limited`. Mock calls count; `422` requests and `429` requests do not. Buckets are in memory and reset on restart.
 - **LLM timeout:** 15 seconds per completion, with the fallback in section 7.5. The call is not ended.
-- **Tool bounds:** Two tool rounds and six tool executions per turn.
+- **Tool bounds:** Five tool rounds and six tool executions per turn.
 
 ## 9. Twilio boundary and `twilio-agent-connect` hook
 

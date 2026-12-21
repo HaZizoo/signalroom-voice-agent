@@ -69,9 +69,17 @@ class FakeLLM:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
+        *,
+        tool_choice: str | None = None,
     ):
         # Copy so later turns or mutations cannot change what the fake saw.
-        self.calls.append({"messages": copy.deepcopy(messages), "tools": copy.deepcopy(tools)})
+        self.calls.append(
+            {
+                "messages": copy.deepcopy(messages),
+                "tools": copy.deepcopy(tools),
+                "tool_choice": tool_choice,
+            }
+        )
         script: Any = self._scripts.pop(0) if self._scripts else self.default_content
 
         if callable(script):

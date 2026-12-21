@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import threading
 
+import httpx
+from openai import BadRequestError
+
 from app.models import ACK_DIAGNOSTIC, ACK_INCIDENT, FALLBACK_MESSAGE
 from conftest import (
+    MOCK_PROMPT,
     MOCK_SMS_SID_RE,
     FakeLLM,
     blocking_script,
     content_script,
+    make_guardrails,
     prompt_frame,
     receive_voice_reply,
+    recv_json_until,
     setup_frame,
     tool_call_script,
 )
@@ -251,7 +257,8 @@ def test_voice_incident_and_sms_tools_validate_and_broadcast(client_factory):
     assert len(llm.calls) == 3
     assert llm.calls[0]["tools"] is not None
     assert llm.calls[1]["tools"] is not None
-    assert llm.calls[2]["tools"] is None
+    assert llm.calls[2]["tools"] is not None
+    assert [call["tool_choice"] for call in llm.calls] == ["auto", "auto", "auto"]
     assert len([m for m in llm.calls[2]["messages"] if m["role"] == "tool"]) == 2
 
 
@@ -435,6 +442,190 @@ def test_voice_interrupt_cancels_stream_trims_history_and_keeps_socket(client_fa
         "Auth A P I is degraded right now." not in str(message.get("content", ""))
         for message in after_interrupt
     )
+
+
+def test_voice_three_round_tool_chain_speaks_summary_and_sends_sms(client_factory):
+    final_text = "Payments worker is down and the S M S summary is sent."
+    llm = FakeLLM(
+        [
+            tool_call_script(
+                [
+                    {
+                        "id": "call_diag",
+                        "name": "run_service_diagnostic",
+                        "arguments": {"service_name": "payments-worker", "check_type": "all"},
+                    }
+                ]
+            ),
+            tool_call_script(
+                [
+                    {
+                        "id": "call_incident",
+                        "name": "create_or_update_incident",
+                        "arguments": {
+                            "title": "Payments worker outage",
+                            "severity": "sev1",
+                            "service_name": "payments-worker",
+                            "summary": "Error rate is 81.2% on v5.2.",
+                            "status": "open",
+                        },
+                    }
+                ]
+            ),
+            tool_call_script(
+                [
+                    {
+                        "id": "call_sms",
+                        "name": "send_sms_summary",
+                        "arguments": {
+                            "to_number": "+15550100001",
+                            "incident_id": "INC-001",
+                            "message": "INC-001 payments-worker outage: 81.2% errors on v5.2.",
+                        },
+                    }
+                ]
+            ),
+            content_script(final_text),
+        ]
+    )
+    client, _ = client_factory(llm=llm)
+
+    with client:
+        with client.websocket_connect("/ws/dashboard") as dashboard:
+            assert dashboard.receive_json()["type"] == "snapshot"
+
+            with client.websocket_connect("/ws/voice") as voice:
+                voice.send_json(setup_frame(from_number="+15550100001"))
+                assert dashboard.receive_json()["type"] == "call.updated"
+
+                voice.send_json(prompt_frame(MOCK_PROMPT))
+                frames = receive_voice_reply(voice)
+                assert frames == [
+                    {"type": "text", "token": ACK_DIAGNOSTIC, "last": False},
+                    {"type": "text", "token": final_text, "last": True},
+                ]
+
+                events = recv_json_until(
+                    dashboard,
+                    lambda frame: frame.get("type") == "transcript.chunk"
+                    and frame["data"].get("role") == "agent"
+                    and frame["data"].get("final") is True,
+                    limit=40,
+                )
+
+        tool_names = [event["data"]["name"] for event in events if event["type"] == "tool.started"]
+        assert tool_names == [
+            "run_service_diagnostic",
+            "create_or_update_incident",
+            "send_sms_summary",
+        ]
+        sms_events = [event for event in events if event["type"] == "sms.updated"]
+        assert len(sms_events) == 1
+        sms = sms_events[0]["data"]
+        assert sms["incident_id"] == "INC-001"
+        assert sms["to_number"] == "+15550100001"
+        assert sms["mode"] == "mock"
+        assert sms["status"] == "mock_sent"
+        assert MOCK_SMS_SID_RE.fullmatch(sms["provider_message_sid"])
+        assert events[-1]["type"] == "transcript.chunk"
+        assert events[-1]["data"]["text"] == final_text
+
+        incidents = client.get("/api/incidents").json()["incidents"]
+        assert len(incidents) == 1
+        assert incidents[0]["id"] == "INC-001"
+        assert incidents[0]["severity"] == "sev1"
+        assert incidents[0]["service_name"] == "payments-worker"
+
+    assert len(llm.calls) == 4
+    assert [call["tool_choice"] for call in llm.calls] == ["auto", "auto", "auto", "auto"]
+    final_tool_messages = [m for m in llm.calls[3]["messages"] if m["role"] == "tool"]
+    assert len(final_tool_messages) == 3
+
+
+def test_voice_tool_use_failure_recovers_without_tools(client_factory):
+    async def failing_script(messages, tools=None):
+        request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+        response = httpx.Response(400, request=request)
+        raise BadRequestError(
+            "tool_use_failed",
+            response=response,
+            body={"error": {"code": "tool_use_failed"}},
+        )
+        yield  # pragma: no cover
+
+    llm = FakeLLM(
+        [
+            failing_script,
+            content_script("Payments worker is down right now."),
+        ]
+    )
+    client, _ = client_factory(llm=llm)
+
+    with client:
+        with client.websocket_connect("/ws/voice") as voice:
+            voice.send_json(setup_frame())
+            voice.send_json(prompt_frame("Check payments-worker."))
+            frames = receive_voice_reply(voice)
+            assert frames == [
+                {"type": "text", "token": "Payments worker is down right now.", "last": True}
+            ]
+
+    assert len(llm.calls) == 2
+    assert llm.calls[0]["tool_choice"] == "auto"
+    assert llm.calls[1]["tool_choice"] == "none"
+    assert llm.calls[1]["tools"] is not None
+    assert any(
+        message["role"] == "system" and "Tool calls are disabled" in message["content"]
+        for message in llm.calls[1]["messages"]
+    )
+
+
+def test_voice_max_tool_rounds_exhausted_speaks_tool_result_summary(client_factory):
+    llm = FakeLLM(
+        [
+            tool_call_script(
+                [
+                    {
+                        "id": "call_diag",
+                        "name": "run_service_diagnostic",
+                        "arguments": {"service_name": "payments-worker", "check_type": "all"},
+                    }
+                ]
+            ),
+            tool_call_script(
+                [
+                    {
+                        "id": "call_incident",
+                        "name": "create_or_update_incident",
+                        "arguments": {
+                            "title": "Payments worker outage",
+                            "severity": "sev1",
+                            "service_name": "payments-worker",
+                            "summary": "Error rate is 81.2% on v5.2.",
+                            "status": "open",
+                        },
+                    }
+                ]
+            ),
+        ]
+    )
+    client, _ = client_factory(llm=llm, guardrails=make_guardrails(max_tool_rounds=1))
+
+    with client:
+        with client.websocket_connect("/ws/voice") as voice:
+            voice.send_json(setup_frame())
+            voice.send_json(prompt_frame("Check payments-worker and open an incident."))
+            frames = receive_voice_reply(voice)
+            assert frames == [
+                {"type": "text", "token": ACK_DIAGNOSTIC, "last": False},
+                {"type": "text", "token": "payments worker is outage.", "last": True},
+            ]
+
+        assert client.get("/api/incidents").json() == {"incidents": []}
+
+    assert len(llm.calls) == 2
+    assert llm.calls[1]["tool_choice"] == "none"
+    assert llm.calls[1]["tools"] is not None
 
 
 def test_voice_invalid_first_frame_closes_with_1008_and_creates_no_call(client_factory):

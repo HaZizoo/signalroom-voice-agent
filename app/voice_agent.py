@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, BadRequestError
 
 from app.config import GuardrailSettings, Settings
 from app.models import (
@@ -69,6 +69,8 @@ class LLMClient(Protocol):
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
+        *,
+        tool_choice: str | None = None,
     ) -> AsyncIterator[LLMStreamItem]: ...
 
 
@@ -88,6 +90,8 @@ class OpenAILLMClient:
         self,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
+        *,
+        tool_choice: str | None = None,
     ) -> AsyncIterator[LLMStreamItem]:
         kwargs: dict[str, Any] = {
             "model": self.model,
@@ -96,7 +100,7 @@ class OpenAILLMClient:
         }
         if tools:
             kwargs["tools"] = tools
-            kwargs["tool_choice"] = "auto"
+            kwargs["tool_choice"] = tool_choice or "auto"
 
         stream = await self._client.chat.completions.create(**kwargs)
         try:
@@ -533,12 +537,14 @@ class VoiceAgent:
             offer_tools = tool_rounds < self.guardrails.max_tool_rounds
             try:
                 content, tool_calls = await self._collect_completion(turn, offer_tools=offer_tools)
-            except (TimeoutError, Exception) as exc:
+            except Exception as exc:
                 logger.warning(
                     "LLM completion failed for turn %s: %s",
                     turn.turn_id,
                     type(exc).__name__,
                 )
+                if _is_tool_use_failure(exc) and await self._recover_without_tools(turn):
+                    return
                 await self._send_fallback(turn)
                 return
 
@@ -548,9 +554,12 @@ class VoiceAgent:
                 continue
 
             if tool_calls and not offer_tools:
-                logger.warning("Tool calls returned after tool rounds ended; using fallback")
-                await self._send_fallback(turn)
-                return
+                logger.warning(
+                    "Tool calls returned after tool rounds ended for turn %s; speaking summary",
+                    turn.turn_id,
+                )
+                if not content.strip():
+                    content = self._tool_result_summary(turn)
 
             final_spoken = await self._speak_final(turn, content)
             if not final_spoken:
@@ -560,17 +569,72 @@ class VoiceAgent:
             self._commit_turn(turn, assistant_final=final_spoken)
             return
 
+    async def _recover_without_tools(self, turn: ActiveTurn) -> bool:
+        """Retry a completion with tool_choice="none" after a provider tool-use error."""
+
+        content = ""
+        try:
+            content, _ = await self._collect_completion(turn, offer_tools=False)
+        except Exception as exc:
+            logger.warning(
+                "Tool-free recovery failed for turn %s: %s",
+                turn.turn_id,
+                type(exc).__name__,
+            )
+        if not content.strip():
+            content = self._tool_result_summary(turn)
+        final_spoken = await self._speak_final(turn, content)
+        if not final_spoken:
+            return False
+        self._commit_turn(turn, assistant_final=final_spoken)
+        return True
+
+    @staticmethod
+    def _tool_result_summary(turn: ActiveTurn) -> str:
+        """Build one short spoken sentence from the tool results collected so far."""
+
+        clauses: list[str] = []
+        for message in turn.working_messages:
+            if message.get("role") != "tool":
+                continue
+            try:
+                envelope = json.loads(message.get("content") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(envelope, dict) or not envelope.get("ok"):
+                continue
+            result = envelope.get("result")
+            if not isinstance(result, dict):
+                continue
+            service_name = result.get("service_name")
+            status = result.get("status")
+            if service_name and status and "latency_ms" in result:
+                clauses.append(f"{service_name} is {status}")
+            elif result.get("id") and result.get("severity"):
+                clauses.append(f"{result['id']} is {result.get('status') or 'open'}")
+            elif result.get("provider_message_sid"):
+                clauses.append("the S M S summary is sent")
+        unique = list(dict.fromkeys(clauses))
+        if not unique:
+            return ""
+        if len(unique) == 1:
+            body = unique[0]
+        else:
+            body = ", ".join(unique[:-1]) + " and " + unique[-1]
+        return body[0].upper() + body[1:] + "."
+
     async def _collect_completion(
         self, turn: ActiveTurn, *, offer_tools: bool
     ) -> tuple[str, list[_ToolCall]]:
-        messages = await self._build_llm_messages(turn)
-        tools = TOOL_SCHEMAS if offer_tools else None
+        messages = await self._build_llm_messages(turn, tools_disabled=not offer_tools)
+        tools = TOOL_SCHEMAS
+        tool_choice = "auto" if offer_tools else "none"
         iterator: AsyncIterator[LLMStreamItem] | None = None
         content_parts: list[str] = []
         pending: dict[int, dict[str, str]] = {}
 
         try:
-            iterator = self.llm.stream(messages, tools)
+            iterator = self.llm.stream(messages, tools, tool_choice=tool_choice)
             async with asyncio.timeout(self.guardrails.llm_timeout_seconds):
                 async for item in iterator:
                     if isinstance(item, LLMTextDelta):
@@ -799,13 +863,26 @@ class VoiceAgent:
 
     # ----- prompt construction ----------------------------------------------
 
-    async def _build_llm_messages(self, turn: ActiveTurn) -> list[dict[str, Any]]:
+    async def _build_llm_messages(
+        self, turn: ActiveTurn, *, tools_disabled: bool = False
+    ) -> list[dict[str, Any]]:
         system_prompt = await self._build_system_prompt(turn.live)
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for message in turn.live.history[: turn.base_len + 1]:
             messages.append(copy.deepcopy(message))
         for message in turn.working_messages:
             messages.append(copy.deepcopy(message))
+        if tools_disabled:
+            messages.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "Tool calls are disabled for this reply. Do not call any tools. "
+                        "Give one short spoken summary of what you know or what the tools "
+                        "returned, in plain spoken English."
+                    ),
+                }
+            )
         return messages
 
     async def _build_system_prompt(self, live: LiveCall) -> str:
@@ -851,6 +928,14 @@ Current UTC time: {iso_z(utcnow())}
 Active and recent incidents:
 {incidents_text}
 """
+
+
+def _is_tool_use_failure(exc: BaseException) -> bool:
+    if isinstance(exc, BadRequestError):
+        return True
+    if getattr(exc, "code", None) == "tool_use_failed":
+        return True
+    return "tool_use_failed" in str(exc)
 
 
 def _arguments_object(raw: str | dict[str, Any] | Any) -> dict[str, Any]:

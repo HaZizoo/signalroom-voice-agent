@@ -30,7 +30,7 @@ const API_BASE_URL = (
 const DIAL_IN_NUMBER = import.meta.env.VITE_DIAL_IN_NUMBER?.trim() || 'Not configured';
 
 async function fetchJson<T>(url: string, signal: AbortSignal): Promise<T> {
-  const response = await fetch(url, { signal });
+  const response = await fetch(url, { signal, cache: 'no-store' });
   if (!response.ok) {
     throw new Error(`Request failed with status ${response.status}`);
   }
@@ -46,10 +46,15 @@ export default function App() {
 
   const handleEvent = useCallback((event: DashboardEvent) => {
     switch (event.type) {
-      case 'snapshot':
+      case 'snapshot': {
         setCalls(sortCalls(event.data.calls ?? []));
         setIncidents(sortIncidents(event.data.incidents ?? []));
+        const snapshotMode = event.data.twilio_mock_mode;
+        if (typeof snapshotMode === 'boolean') {
+          setMockMode(snapshotMode);
+        }
         break;
+      }
       case 'call.updated':
         setCalls((previous) => upsertCall(previous, event.data));
         if (event.data.status === 'completed' || event.data.status === 'failed') {
@@ -101,7 +106,18 @@ export default function App() {
       }
       if (healthResult.status === 'fulfilled') {
         const mock = healthResult.value.twilio_mock_mode;
-        setMockMode(typeof mock === 'boolean' ? mock : null);
+        if (typeof mock === 'boolean') {
+          setMockMode(mock);
+        } else {
+          console.warn(
+            'Health response has no boolean twilio_mock_mode; keeping the dashboard snapshot mode.',
+          );
+        }
+      } else {
+        console.warn(
+          'Health request failed; keeping the dashboard snapshot mode.',
+          healthResult.reason,
+        );
       }
     }
 

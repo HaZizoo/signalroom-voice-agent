@@ -145,7 +145,11 @@ def test_outbound_mock_call_broadcasts_ordered_dashboard_events(client_factory):
         with client.websocket_connect("/ws/dashboard") as dashboard:
             snapshot = dashboard.receive_json()
             assert snapshot["type"] == "snapshot"
-            assert snapshot["data"] == {"calls": [], "incidents": []}
+            assert snapshot["data"] == {
+                "calls": [],
+                "incidents": [],
+                "twilio_mock_mode": True,
+            }
 
             response = client.post("/api/calls/outbound", json={"to_number": "+15550100002"})
             assert response.status_code == 202

@@ -305,6 +305,7 @@ class SmsUpdatedData(StrictOutput):
 class SnapshotData(StrictOutput):
     calls: list[CallRecord]
     incidents: list[Incident]
+    twilio_mock_mode: bool
 
 
 class DashboardEvent(StrictOutput):

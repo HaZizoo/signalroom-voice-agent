@@ -88,6 +88,7 @@ export interface SmsUpdated {
 export interface SnapshotData {
   calls: CallRecord[];
   incidents: Incident[];
+  twilio_mock_mode?: boolean;
 }
 
 export type DashboardEvent =
