@@ -145,13 +145,23 @@ export function TriggerCallPanel({ apiBaseUrl, calls }: TriggerCallPanelProps) {
           <h2 className="text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
             Active Call
           </h2>
-          {activeCall && (
-            <span
-              className={`rounded-full border px-2 py-0.5 font-mono text-[10px] uppercase ${callStatusClasses(activeCall.status)}`}
-            >
-              {activeCall.status}
-            </span>
-          )}
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
+            {activeCall?.returning_caller && (
+              <span className="rounded-full border border-violet-400/40 bg-violet-400/10 px-2 py-0.5 font-mono text-[10px] uppercase text-violet-200">
+                Returning caller
+                {(activeCall.prior_call_count ?? 0) > 0
+                  ? ` · ${(activeCall.prior_call_count ?? 0) + 1}x`
+                  : ''}
+              </span>
+            )}
+            {activeCall && (
+              <span
+                className={`rounded-full border px-2 py-0.5 font-mono text-[10px] uppercase ${callStatusClasses(activeCall.status)}`}
+              >
+                {activeCall.status}
+              </span>
+            )}
+          </div>
         </div>
 
         {activeCall === null ? (

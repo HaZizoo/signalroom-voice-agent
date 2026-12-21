@@ -21,6 +21,8 @@ export interface Incident {
   status: IncidentStatus;
   created_at: string;
   updated_at: string;
+  github_issue_url?: string | null;
+  github_issue_number?: number | null;
 }
 
 export interface CallRecord {
@@ -35,6 +37,8 @@ export interface CallRecord {
   started_at: string;
   connected_at: string | null;
   ended_at: string | null;
+  returning_caller?: boolean;
+  prior_call_count?: number;
 }
 
 export interface HealthResponse {

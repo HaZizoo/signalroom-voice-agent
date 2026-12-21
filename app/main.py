@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import os
+import re
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -16,11 +17,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 
 from app.config import GuardrailSettings, Settings
+from app.db import GitHubIssuesClient, normalize_caller_number
 from app.models import (
     MAX_DURATION_MESSAGE,
     CallListResponse,
     ErrorDetail,
     HealthResponse,
+    Incident,
     IncidentListResponse,
     OutboundCallRequest,
     OutboundCallResponse,
@@ -69,6 +72,47 @@ def _default_db_path() -> Path:
     return Path(override) if override else DEFAULT_DB_PATH
 
 
+def _shorten_sentence(text: str, limit: int = 240) -> str:
+    flat = " ".join(text.split())
+    if not flat:
+        return ""
+    match = re.search(r"(.+?[.!?])(?:\s|$)", flat)
+    sentence = match.group(1) if match else flat
+    if len(sentence) > limit:
+        sentence = sentence[: limit - 1].rstrip() + "…"
+    if sentence[-1] not in ".!?":
+        sentence += "."
+    return sentence
+
+
+def _build_call_summary(live: LiveCall, latest_incident: Incident | None) -> str:
+    if latest_incident is not None and latest_incident.updated_at >= live.call.started_at:
+        return _shorten_sentence(
+            f"Handled {latest_incident.id} on {latest_incident.service_name}: "
+            f"{latest_incident.title} ({latest_incident.status})."
+        )
+    for message in reversed(live.history):
+        if message.get("role") == "user":
+            content = str(message.get("content", "")).strip()
+            if content:
+                summary = _shorten_sentence(f"Caller asked: {content}")
+                if summary:
+                    return summary
+    return "Call ended with no caller request recorded."
+
+
+async def _record_caller_memory(state: AppState, live: LiveCall) -> None:
+    if normalize_caller_number(live.caller_number) is None:
+        return
+    latest = await state.latest_incident_for_caller(live.caller_number)
+    summary = _build_call_summary(live, latest)
+    await state.record_call_memory(
+        live.caller_number,
+        summary=summary,
+        incident_id=latest.id if latest is not None else None,
+    )
+
+
 def create_app(
     settings: Settings | None = None,
     *,
@@ -76,10 +120,18 @@ def create_app(
     llm: Any | None = None,
     twilio: TwilioGateway | None = None,
     guardrails: GuardrailSettings | None = None,
+    github: Any | None = None,
 ) -> FastAPI:
     settings = settings or Settings()
     guardrails = guardrails or GuardrailSettings()
-    state = AppState(db_path or _default_db_path(), guardrails)
+    if github is None and settings.github_configured:
+        github_client: Any = GitHubIssuesClient(
+            token=settings.github_token.get_secret_value(),
+            repo=settings.github_repo,
+        )
+    else:
+        github_client = github
+    state = AppState(db_path or _default_db_path(), guardrails, github=github_client)
     gateway = twilio if twilio is not None else make_gateway(settings, guardrails)
     llm_client = llm if llm is not None else OpenAILLMClient(settings, guardrails)
     agent = VoiceAgent(state=state, gateway=gateway, llm=llm_client, guardrails=guardrails)
@@ -107,6 +159,7 @@ def create_app(
     app.state.gateway = gateway
     app.state.llm = llm_client
     app.state.agent = agent
+    app.state.github = github_client
 
     app.add_middleware(
         CORSMiddleware,
@@ -169,6 +222,7 @@ def create_app(
             ) from exc
 
         is_mock = settings.twilio_mock_mode
+        memory = await state.get_caller_memory(request.to_number)
         call = await state.create_call(
             provider_call_sid=provider_call.sid,
             direction="outbound",
@@ -177,6 +231,8 @@ def create_app(
             to_number=request.to_number,
             status="queued",
             started_at=utcnow(),
+            returning_caller=memory.returning,
+            prior_call_count=memory.prior_call_count,
         )
         await state.broadcast("call.updated", call)
 
@@ -205,6 +261,7 @@ def create_app(
             if connected is None:
                 return
             live = await state.sessions.create_or_get(connected)
+            live.caller_memory = await state.get_caller_memory(live.caller_number)
             await state.broadcast("call.updated", connected)
 
             turn_id = str(uuid.uuid4())
@@ -238,6 +295,11 @@ def create_app(
             )
             if ended is not None:
                 live.call = ended
+            try:
+                await _record_caller_memory(state, live)
+            except Exception:
+                logger.exception("Could not persist caller memory for %s", provider_call_sid)
+            if ended is not None:
                 await state.broadcast("call.updated", ended)
         except asyncio.CancelledError:
             raise
@@ -250,6 +312,10 @@ def create_app(
                     end_reason="ws_error",
                     ended_at=utcnow(),
                 )
+                if failed is not None and live is not None:
+                    live.call = failed
+                if live is not None:
+                    await _record_caller_memory(state, live)
                 if failed is not None:
                     await state.broadcast("call.updated", failed)
             except Exception:
@@ -318,6 +384,7 @@ def create_app(
             )
             live = await state.sessions.create_or_get(record)
             live.session_id = first_event.session_id
+            live.caller_memory = await state.get_caller_memory(live.caller_number)
             await state.broadcast("call.updated", record)
         except Exception:
             logger.exception("Voice setup failed for %s", first_event.call_sid)
@@ -382,6 +449,11 @@ def create_app(
                     )
                     if ended is not None:
                         live.call = ended
+                    try:
+                        await _record_caller_memory(state, live)
+                    except Exception:
+                        logger.exception("Could not persist caller memory for %s", live.provider_call_sid)
+                    if ended is not None:
                         await state.broadcast("call.updated", ended)
                 except Exception:
                     logger.exception("Could not persist max-duration close for %s", live.provider_call_sid)
@@ -480,6 +552,11 @@ def create_app(
                         )
                     if updated is not None:
                         live.call = updated
+                        if updated.status == "completed":
+                            try:
+                                await _record_caller_memory(state, live)
+                            except Exception:
+                                logger.exception("Could not persist caller memory for %s", live.provider_call_sid)
                         await state.broadcast("call.updated", updated)
                 except Exception:
                     logger.exception("Could not finalize call %s", live.provider_call_sid)

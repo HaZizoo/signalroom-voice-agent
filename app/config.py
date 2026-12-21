@@ -10,6 +10,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 E164_PATTERN = re.compile(r"^\+[1-9][0-9]{7,14}$")
 DOMAIN_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
+GITHUB_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 class GuardrailSettings(BaseModel):
@@ -45,10 +46,18 @@ class Settings(BaseSettings):
     public_domain: str = Field(min_length=1)
     twilio_mock_mode: bool = True
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
+    github_token: SecretStr = SecretStr("")
+    github_repo: str = ""
 
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def github_configured(self) -> bool:
+        return bool(self.github_token.get_secret_value().strip()) and bool(
+            GITHUB_REPO_PATTERN.fullmatch(self.github_repo)
+        )
 
     @field_validator("openai_api_key")
     @classmethod
@@ -63,6 +72,13 @@ class Settings(BaseSettings):
         parsed = urlsplit(value)
         if parsed.scheme not in {"http", "https"} or not parsed.netloc:
             raise ValueError("LLM_BASE_URL must be a valid http:// or https:// URL.")
+        return value
+
+    @field_validator("github_repo")
+    @classmethod
+    def _validate_github_repo(cls, value: str) -> str:
+        if value and not GITHUB_REPO_PATTERN.fullmatch(value):
+            raise ValueError("GITHUB_REPO must use the owner/repo format.")
         return value
 
     @field_validator("public_domain")

@@ -19,6 +19,7 @@ from fastapi import WebSocket
 from pydantic import BaseModel
 
 from app.config import GuardrailSettings
+from app.db import CallerMemory, CallerProfile, migrate_schema, normalize_caller_number
 from app.models import (
     CallRecord,
     CreateOrUpdateIncidentArgs,
@@ -52,13 +53,23 @@ CREATE TABLE IF NOT EXISTS incidents (
     summary TEXT NOT NULL,
     status TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    github_issue_url TEXT,
+    github_issue_number INTEGER,
+    caller_number TEXT
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_one_active_service
     ON incidents(service_name) WHERE status <> 'resolved';
 CREATE TABLE IF NOT EXISTS counters (
     name TEXT PRIMARY KEY,
     value INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS caller_profiles (
+    caller_number TEXT PRIMARY KEY,
+    last_call_at TEXT,
+    call_count INTEGER NOT NULL DEFAULT 0,
+    last_summary TEXT,
+    last_incident_id TEXT
 );
 """
 
@@ -88,6 +99,8 @@ def _call_from_row(row: sqlite3.Row) -> CallRecord:
         started_at=parse_iso(row["started_at"]),
         connected_at=parse_iso(row["connected_at"]) if row["connected_at"] else None,
         ended_at=parse_iso(row["ended_at"]) if row["ended_at"] else None,
+        returning_caller=bool(row["returning_caller"]),
+        prior_call_count=int(row["prior_call_count"] or 0),
     )
 
 
@@ -101,6 +114,10 @@ def _incident_from_row(row: sqlite3.Row) -> Incident:
         status=row["status"],
         created_at=parse_iso(row["created_at"]),
         updated_at=parse_iso(row["updated_at"]),
+        github_issue_url=row["github_issue_url"],
+        github_issue_number=(
+            int(row["github_issue_number"]) if row["github_issue_number"] is not None else None
+        ),
     )
 
 
@@ -132,6 +149,7 @@ class LiveCall:
     close_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     ended: bool = False
     session_id: str | None = None
+    caller_memory: CallerMemory | None = None
 
     @property
     def call_id(self) -> str:
@@ -299,9 +317,16 @@ class ConnectionManager:
 
 
 class AppState:
-    def __init__(self, db_path: Path | str, guardrails: GuardrailSettings) -> None:
+    def __init__(
+        self,
+        db_path: Path | str,
+        guardrails: GuardrailSettings,
+        *,
+        github: Any | None = None,
+    ) -> None:
         self.db_path = Path(db_path)
         self.guardrails = guardrails
+        self.github = github
         self.sessions = SessionStore()
         self.dashboard = ConnectionManager()
         self._db_lock = asyncio.Lock()
@@ -325,6 +350,7 @@ class AppState:
         try:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(_SCHEMA)
+            migrate_schema(connection)
         finally:
             connection.close()
 
@@ -341,6 +367,8 @@ class AppState:
         status: str = "queued",
         started_at: datetime | None = None,
         connected_at: datetime | None = None,
+        returning_caller: bool = False,
+        prior_call_count: int = 0,
     ) -> CallRecord:
         now = started_at or utcnow()
         record = CallRecord(
@@ -355,6 +383,8 @@ class AppState:
             started_at=now,
             connected_at=connected_at,
             ended_at=None,
+            returning_caller=returning_caller,
+            prior_call_count=prior_call_count,
         )
         async with self._db_lock:
             connection = self._connect()
@@ -364,8 +394,9 @@ class AppState:
                     """
                     INSERT INTO calls (
                         id, provider_call_sid, direction, mode, from_number, to_number,
-                        status, end_reason, started_at, connected_at, ended_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        status, end_reason, started_at, connected_at, ended_at,
+                        returning_caller, prior_call_count
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record.id,
@@ -379,6 +410,8 @@ class AppState:
                         iso_z(record.started_at),
                         iso_z(record.connected_at) if record.connected_at else None,
                         None,
+                        int(record.returning_caller),
+                        record.prior_call_count,
                     ),
                 )
                 connection.execute("COMMIT")
@@ -461,11 +494,21 @@ class AppState:
                 row = connection.execute(
                     "SELECT * FROM calls WHERE provider_call_sid = ?", (call_sid,)
                 ).fetchone()
+                is_outbound = (direction or "").startswith("outbound")
+                if row is None:
+                    caller_raw = to_number if is_outbound else from_number
+                else:
+                    caller_raw = to_number if row["direction"] == "outbound" else from_number
+                    if not caller_raw:
+                        caller_raw = row["to_number"] if row["direction"] == "outbound" else row["from_number"]
+                caller_key = normalize_caller_number(caller_raw)
+                prior_count = self._caller_count(connection, caller_key)
+                returning = caller_key is not None and prior_count > 0
                 if row is None:
                     record = CallRecord(
                         id=str(uuid.uuid4()),
                         provider_call_sid=call_sid,
-                        direction="outbound" if (direction or "").startswith("outbound") else "inbound",
+                        direction="outbound" if is_outbound else "inbound",
                         mode="twilio",
                         from_number=from_number,
                         to_number=to_number,
@@ -474,13 +517,16 @@ class AppState:
                         started_at=now,
                         connected_at=now,
                         ended_at=None,
+                        returning_caller=returning,
+                        prior_call_count=prior_count,
                     )
                     connection.execute(
                         """
                         INSERT INTO calls (
                             id, provider_call_sid, direction, mode, from_number, to_number,
-                            status, end_reason, started_at, connected_at, ended_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            status, end_reason, started_at, connected_at, ended_at,
+                            returning_caller, prior_call_count
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             record.id,
@@ -494,16 +540,19 @@ class AppState:
                             iso_z(record.started_at),
                             iso_z(now),
                             None,
+                            int(returning),
+                            prior_count,
                         ),
                     )
                 else:
                     connection.execute(
                         """
                         UPDATE calls
-                        SET status = 'in_progress', connected_at = ?, end_reason = NULL, ended_at = NULL
+                        SET status = 'in_progress', connected_at = ?, end_reason = NULL, ended_at = NULL,
+                            returning_caller = ?, prior_call_count = ?
                         WHERE id = ?
                         """,
-                        (iso_z(now), row["id"]),
+                        (iso_z(now), int(returning), prior_count, row["id"]),
                     )
                     row = connection.execute(
                         "SELECT * FROM calls WHERE id = ?", (row["id"],)
@@ -555,11 +604,35 @@ class AppState:
             finally:
                 connection.close()
 
-    async def upsert_incident(self, args: CreateOrUpdateIncidentArgs) -> Incident | None:
+    async def get_active_incident(self, service_name: str) -> Incident | None:
+        async with self._db_lock:
+            connection = self._connect()
+            try:
+                row = connection.execute(
+                    """
+                    SELECT * FROM incidents
+                    WHERE service_name = ? AND status <> 'resolved'
+                    LIMIT 1
+                    """,
+                    (service_name,),
+                ).fetchone()
+                return _incident_from_row(row) if row else None
+            finally:
+                connection.close()
+
+    async def upsert_incident(
+        self,
+        args: CreateOrUpdateIncidentArgs,
+        *,
+        caller_number: str | None = None,
+    ) -> Incident | None:
         """Upsert the one active incident for a service. Returns None when resolving nothing."""
 
         now = utcnow()
         now_text = iso_z(now)
+        caller_key = normalize_caller_number(caller_number)
+        github_url: str | None
+        github_number: int | None
         async with self._db_lock:
             connection = self._connect()
             try:
@@ -576,7 +649,8 @@ class AppState:
                     connection.execute(
                         """
                         UPDATE incidents
-                        SET title = ?, severity = ?, summary = ?, status = ?, updated_at = ?
+                        SET title = ?, severity = ?, summary = ?, status = ?, updated_at = ?,
+                            caller_number = COALESCE(?, caller_number)
                         WHERE id = ?
                         """,
                         (
@@ -585,11 +659,18 @@ class AppState:
                             args.summary,
                             args.status,
                             now_text,
+                            caller_key,
                             row["id"],
                         ),
                     )
                     incident_id = row["id"]
                     created_text = row["created_at"]
+                    github_url = row["github_issue_url"]
+                    github_number = (
+                        int(row["github_issue_number"])
+                        if row["github_issue_number"] is not None
+                        else None
+                    )
                 else:
                     if args.status == "resolved":
                         connection.execute("ROLLBACK")
@@ -607,11 +688,14 @@ class AppState:
                     )
                     incident_id = f"INC-{next_value:03d}"
                     created_text = now_text
+                    github_url = None
+                    github_number = None
                     connection.execute(
                         """
                         INSERT INTO incidents (
-                            id, title, severity, service_name, summary, status, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            id, title, severity, service_name, summary, status, created_at,
+                            updated_at, github_issue_url, github_issue_number, caller_number
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             incident_id,
@@ -622,6 +706,9 @@ class AppState:
                             args.status,
                             created_text,
                             now_text,
+                            github_url,
+                            github_number,
+                            caller_key,
                         ),
                     )
                 connection.execute("COMMIT")
@@ -641,6 +728,146 @@ class AppState:
             status=args.status,
             created_at=parse_iso(created_text),
             updated_at=parse_iso(now_text),
+            github_issue_url=github_url,
+            github_issue_number=github_number,
+        )
+
+    async def set_incident_github(
+        self,
+        incident_id: str,
+        *,
+        url: str | None,
+        number: int | None,
+    ) -> Incident | None:
+        async with self._db_lock:
+            connection = self._connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    "UPDATE incidents SET github_issue_url = ?, github_issue_number = ? WHERE id = ?",
+                    (url, number, incident_id),
+                )
+                row = connection.execute(
+                    "SELECT * FROM incidents WHERE id = ?", (incident_id,)
+                ).fetchone()
+                connection.execute("COMMIT")
+                return _incident_from_row(row) if row else None
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+            finally:
+                connection.close()
+
+    # ----- caller memory -----------------------------------------------------
+
+    @staticmethod
+    def _caller_count(connection: sqlite3.Connection, caller_key: str | None) -> int:
+        if caller_key is None:
+            return 0
+        row = connection.execute(
+            "SELECT call_count FROM caller_profiles WHERE caller_number = ?", (caller_key,)
+        ).fetchone()
+        return int(row["call_count"]) if row else 0
+
+    async def get_caller_memory(self, caller_number: str | None) -> CallerMemory:
+        key = normalize_caller_number(caller_number)
+        if key is None:
+            return CallerMemory()
+        async with self._db_lock:
+            connection = self._connect()
+            try:
+                profile_row = connection.execute(
+                    "SELECT * FROM caller_profiles WHERE caller_number = ?", (key,)
+                ).fetchone()
+                incident_rows = connection.execute(
+                    """
+                    SELECT * FROM incidents
+                    WHERE caller_number = ? AND status <> 'resolved'
+                    ORDER BY updated_at DESC, rowid DESC
+                    """,
+                    (key,),
+                ).fetchall()
+            finally:
+                connection.close()
+        open_incidents = tuple(_incident_from_row(row) for row in incident_rows)
+        if profile_row is None:
+            return CallerMemory(caller_number=key, open_incidents=open_incidents)
+        return CallerMemory(
+            caller_number=key,
+            prior_call_count=int(profile_row["call_count"]),
+            last_call_at=(
+                parse_iso(profile_row["last_call_at"]) if profile_row["last_call_at"] else None
+            ),
+            last_summary=profile_row["last_summary"],
+            last_incident_id=profile_row["last_incident_id"],
+            open_incidents=open_incidents,
+        )
+
+    async def latest_incident_for_caller(self, caller_number: str | None) -> Incident | None:
+        key = normalize_caller_number(caller_number)
+        if key is None:
+            return None
+        async with self._db_lock:
+            connection = self._connect()
+            try:
+                row = connection.execute(
+                    """
+                    SELECT * FROM incidents
+                    WHERE caller_number = ?
+                    ORDER BY updated_at DESC, rowid DESC
+                    LIMIT 1
+                    """,
+                    (key,),
+                ).fetchone()
+                return _incident_from_row(row) if row else None
+            finally:
+                connection.close()
+
+    async def record_call_memory(
+        self,
+        caller_number: str | None,
+        *,
+        summary: str,
+        incident_id: str | None = None,
+    ) -> CallerProfile | None:
+        key = normalize_caller_number(caller_number)
+        if key is None:
+            return None
+        now_text = iso_z(utcnow())
+        async with self._db_lock:
+            connection = self._connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    """
+                    INSERT INTO caller_profiles (
+                        caller_number, last_call_at, call_count, last_summary, last_incident_id
+                    ) VALUES (?, ?, 1, ?, ?)
+                    ON CONFLICT(caller_number) DO UPDATE SET
+                        last_call_at = excluded.last_call_at,
+                        call_count = caller_profiles.call_count + 1,
+                        last_summary = excluded.last_summary,
+                        last_incident_id = COALESCE(excluded.last_incident_id, caller_profiles.last_incident_id)
+                    """,
+                    (key, now_text, summary, incident_id),
+                )
+                row = connection.execute(
+                    "SELECT * FROM caller_profiles WHERE caller_number = ?", (key,)
+                ).fetchone()
+                connection.execute("COMMIT")
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+            finally:
+                connection.close()
+        return CallerProfile(
+            caller_number=key,
+            call_count=int(row["call_count"]),
+            last_call_at=parse_iso(row["last_call_at"]) if row["last_call_at"] else None,
+            last_summary=row["last_summary"],
+            last_incident_id=row["last_incident_id"],
         )
 
     # ----- outbound rate limit ----------------------------------------------

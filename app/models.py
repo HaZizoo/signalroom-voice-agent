@@ -61,6 +61,8 @@ class Incident(StrictOutput):
     status: IncidentStatus
     created_at: datetime
     updated_at: datetime
+    github_issue_url: str | None = Field(default=None, max_length=500)
+    github_issue_number: int | None = Field(default=None, ge=1)
 
 
 class CallRecord(StrictOutput):
@@ -75,6 +77,8 @@ class CallRecord(StrictOutput):
     started_at: datetime
     connected_at: datetime | None = None
     ended_at: datetime | None = None
+    returning_caller: bool = False
+    prior_call_count: int = Field(default=0, ge=0)
 
 
 class OutboundCallRequest(StrictInput):

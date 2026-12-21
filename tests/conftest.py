@@ -214,6 +214,8 @@ def make_settings(**overrides: Any) -> Settings:
         "twilio_phone_number": "",
         "public_domain": "test.example.com",
         "twilio_mock_mode": True,
+        "github_token": "",
+        "github_repo": "",
     }
     values.update(overrides)
     return Settings(**values)
@@ -300,6 +302,7 @@ def app_factory(tmp_path: Path):
         settings: Settings | None = None,
         guardrails: GuardrailSettings | None = None,
         db_path: Path | None = None,
+        github: Any | None = None,
     ):
         path = db_path or (tmp_path / f"signalroom-{next(counter)}.db")
         return create_app(
@@ -308,6 +311,7 @@ def app_factory(tmp_path: Path):
             llm=llm if llm is not None else FakeLLM(),
             twilio=gateway if gateway is not None else MockTwilioGateway(),
             guardrails=guardrails or make_guardrails(),
+            github=github,
         )
 
     return factory

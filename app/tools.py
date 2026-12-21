@@ -22,7 +22,7 @@ from app.models import (
     ToolEnvelope,
     ToolError,
 )
-from app.state import AppState, utcnow
+from app.state import AppState, iso_z, utcnow
 from app.twilio_client import TwilioGateway, TwilioGatewayError
 
 logger = logging.getLogger(__name__)
@@ -129,6 +129,7 @@ class ToolRuntime:
     state: AppState
     gateway: TwilioGateway
     call_id: str
+    caller_number: str | None = None
 
 
 def _error(code: str, message: str) -> ToolEnvelope:
@@ -192,15 +193,112 @@ async def _run_service_diagnostic(
     return ToolEnvelope(ok=True, result=result.model_dump(mode="json"))
 
 
+def _severity_label(severity: str) -> str:
+    if severity.startswith("sev") and len(severity) == 4:
+        return f"SEV-{severity[-1]}"
+    return severity.upper()
+
+
+def _github_issue_title(incident: Incident) -> str:
+    return f"[{_severity_label(incident.severity)}] {incident.id}: {incident.title}"
+
+
+def _github_issue_body(incident: Incident) -> str:
+    return (
+        "## Incident summary\n\n"
+        f"- **Service:** {incident.service_name}\n"
+        f"- **Severity:** {_severity_label(incident.severity)}\n"
+        f"- **Status:** {incident.status}\n"
+        f"- **Timestamp:** {iso_z(incident.updated_at)}\n\n"
+        "## Summary\n\n"
+        f"{incident.summary}\n"
+    )
+
+
+def _github_update_comment(incident: Incident) -> str:
+    resolved_note = (
+        "Closing this issue because the incident is resolved.\n\n"
+        if incident.status == "resolved"
+        else ""
+    )
+    return (
+        f"{resolved_note}### Update for {incident.id}\n\n"
+        f"- **Title:** {incident.title}\n"
+        f"- **Severity:** {_severity_label(incident.severity)}\n"
+        f"- **Status:** {incident.status}\n"
+        f"- **Updated:** {iso_z(incident.updated_at)}\n\n"
+        f"{incident.summary}\n"
+    )
+
+
+def _sms_message_with_issue_link(message: str, issue_url: str | None) -> str:
+    if not issue_url or issue_url in message:
+        return message
+    suffix = f" Issue: {issue_url}"
+    limit = 320
+    if len(suffix) >= limit:
+        return message
+    room = limit - len(suffix)
+    if len(message) <= room:
+        base = message
+    else:
+        base = message[: max(0, room - 3)].rstrip() + "..."
+    return f"{base}{suffix}"
+
+
 async def _create_or_update_incident(
     args: CreateOrUpdateIncidentArgs, runtime: ToolRuntime
 ) -> ToolEnvelope:
-    incident: Incident | None = await runtime.state.upsert_incident(args)
+    existing = await runtime.state.get_active_incident(args.service_name)
+    incident: Incident | None = await runtime.state.upsert_incident(
+        args, caller_number=runtime.caller_number
+    )
     if incident is None:
         return _error(
             "incident_not_found",
             f"No active incident exists for {args.service_name} to resolve.",
         )
+
+    github = getattr(runtime.state, "github", None)
+    if github is not None and getattr(github, "configured", False):
+        if existing is None:
+            try:
+                number, url = await github.create_issue(
+                    title=_github_issue_title(incident),
+                    body=_github_issue_body(incident),
+                    labels=[args.severity, args.service_name],
+                )
+                stored = await runtime.state.set_incident_github(
+                    incident.id, url=url, number=number
+                )
+                if stored is not None:
+                    incident = stored
+            except Exception as exc:
+                logger.warning(
+                    "GitHub issue creation failed for %s: %s", incident.id, exc
+                )
+        elif incident.github_issue_number:
+            issue_number = incident.github_issue_number
+            try:
+                await github.add_comment(issue_number, _github_update_comment(incident))
+            except Exception as exc:
+                logger.warning(
+                    "GitHub comment failed for %s (#%s): %s",
+                    incident.id,
+                    issue_number,
+                    exc,
+                )
+            if incident.status == "resolved":
+                try:
+                    await github.close_issue(issue_number)
+                except Exception as exc:
+                    logger.warning(
+                        "GitHub close failed for %s (#%s): %s",
+                        incident.id,
+                        issue_number,
+                        exc,
+                    )
+
     # Commit already happened inside upsert_incident; broadcast only after commit.
     await runtime.state.broadcast("incident.updated", incident)
     return ToolEnvelope(ok=True, result=incident.model_dump(mode="json"))
@@ -211,8 +309,9 @@ async def _send_sms_summary(args: SendSmsSummaryArgs, runtime: ToolRuntime) -> T
     if incident is None:
         return _error("incident_not_found", f"Incident {args.incident_id} does not exist.")
 
+    message = _sms_message_with_issue_link(args.message, incident.github_issue_url)
     try:
-        provider_message = await runtime.gateway.send_sms(args.to_number, args.message)
+        provider_message = await runtime.gateway.send_sms(args.to_number, message)
     except TwilioGatewayError as exc:
         logger.warning("SMS send failed for %s: %s", args.incident_id, exc)
         return _error("sms_send_failed", str(exc) or "The SMS could not be sent.")
@@ -240,7 +339,7 @@ async def _send_sms_summary(args: SendSmsSummaryArgs, runtime: ToolRuntime) -> T
             call_id=runtime.call_id,
             incident_id=args.incident_id,
             to_number=args.to_number,
-            message=args.message,
+            message=message,
             mode=result.mode,
             provider_message_sid=result.provider_message_sid,
             status=result.status,

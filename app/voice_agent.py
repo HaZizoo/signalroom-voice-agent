@@ -16,6 +16,7 @@ from typing import Any, Protocol, runtime_checkable
 from openai import AsyncOpenAI, BadRequestError
 
 from app.config import GuardrailSettings, Settings
+from app.db import CallerMemory
 from app.models import (
     ACK_DIAGNOSTIC,
     ACK_INCIDENT,
@@ -530,7 +531,12 @@ class VoiceAgent:
     # ----- main tool loop ----------------------------------------------------
 
     async def _run_loop(self, turn: ActiveTurn) -> None:
-        runtime = ToolRuntime(state=self.state, gateway=self.gateway, call_id=turn.live.call_id)
+        runtime = ToolRuntime(
+            state=self.state,
+            gateway=self.gateway,
+            call_id=turn.live.call_id,
+            caller_number=turn.live.caller_number,
+        )
         tool_rounds = 0
 
         while True:
@@ -897,6 +903,7 @@ class VoiceAgent:
         incidents_text = "\n".join(lines) if lines else "None."
         caller_number = live.caller_number or "unknown"
         service_names = ", ".join(KNOWN_SERVICE_NAMES)
+        caller_memory = _format_caller_memory(live.caller_memory)
 
         return f"""You are SignalRoom, a calm voice incident and operations commander on a live phone call.
 
@@ -917,17 +924,54 @@ TOOL RULES:
 - Use run_service_diagnostic for service health. Never invent status, latency, error rate, or deploy details.
 - Use exact lowercase service names from this list: {service_names}. If a name is not recognized, say so briefly and offer a known service.
 - Use create_or_update_incident to open or update the service's active incident. Use only incident IDs returned by tools or shown under Active incidents.
-- Use send_sms_summary only with an existing incident ID and a plain-text message. The caller number for SMS is {caller_number}. Use it when the caller says "text me" or "send me a summary". If it is unknown, ask for an E.164 number.
+- Use send_sms_summary only with an existing incident ID and a plain-text message. The caller number for SMS is {caller_number}. Use it when the caller says "text me" or "send me a summary". If it is unknown, ask for an E.164 number. When an incident has a github_issue_url, include that exact link in the SMS message text. Never speak a URL aloud.
 - If a tool fails, explain the failure in one short sentence and do not retry the same failing call in a loop.
+- If CALLER MEMORY shows open incidents for a returning caller, greet them as returning and mention their open incident first.
 
 SYSTEM CONTEXT:
 Call ID: {live.call_id}
 Call direction: {live.direction}
 Caller number for SMS: {caller_number}
 Current UTC time: {iso_z(utcnow())}
+{caller_memory}
 Active and recent incidents:
 {incidents_text}
 """
+
+
+def _format_caller_memory(memory: CallerMemory | None) -> str:
+    if memory is None or memory.caller_number is None:
+        return "CALLER MEMORY:\n- No caller history is available."
+    if memory.prior_call_count <= 0 and not memory.open_incidents:
+        return (
+            "CALLER MEMORY:\n"
+            f"- First-time caller ({memory.caller_number}). No prior calls or open incidents."
+        )
+    lines = ["CALLER MEMORY:", f"- Caller number: {memory.caller_number}"]
+    if memory.prior_call_count > 0:
+        last_at = iso_z(memory.last_call_at) if memory.last_call_at else "unknown"
+        lines.append(
+            f"- Returning caller: yes. Prior calls: {memory.prior_call_count}. Last call: {last_at}."
+        )
+    else:
+        lines.append("- Returning caller: no. This is the first call from this number.")
+    if memory.last_summary:
+        lines.append(f"- Last call summary: {memory.last_summary}")
+    if memory.open_incidents:
+        lines.append("- Open incidents for this caller:")
+        for incident in memory.open_incidents[:5]:
+            lines.append(
+                f"  {incident.id} | {incident.service_name} | {incident.severity} | "
+                f"{incident.status} | {incident.title}"
+            )
+        lines.append(
+            "- Greet this returning caller briefly and reference their open incident first. Example: "
+            '"Welcome back. Incident INC-001 on payments-worker is still open. '
+            'Do you want a status check or should I resolve it?"'
+        )
+    else:
+        lines.append("- Open incidents for this caller: none.")
+    return "\n".join(lines)
 
 
 def _is_tool_use_failure(exc: BaseException) -> bool:

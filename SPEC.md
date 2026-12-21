@@ -26,6 +26,7 @@ signalroom/
 │   ├── tools.py           # three tools, fixtures, validation, dispatch
 │   ├── voice_agent.py     # LLM loop, system prompt, speech policy, cancellation
 │   ├── twilio_client.py   # TwiML, relay codec, REST and mock gateways
+│   ├── db.py              # SQLite migrations, caller memory, GitHub issues client
 │   └── state.py           # SQLite repository, live calls, rate limit, broadcasts
 ├── tests/
 │   ├── conftest.py
@@ -39,7 +40,7 @@ signalroom/
 `app/main.py` exposes `create_app(...) -> FastAPI` and module-level `app = create_app()`.
 
 ```python
-create_app(settings=None, *, db_path=None, llm=None, twilio=None, guardrails=None)
+create_app(settings=None, *, db_path=None, llm=None, twilio=None, guardrails=None, github=None)
 ```
 
 The keyword arguments are test seams. Defaults use `.env` settings, `./signalroom.db`, the real LLM client, the gateway selected by `TWILIO_MOCK_MODE`, and default guardrails.
@@ -60,6 +61,8 @@ Run Uvicorn with one worker. Live calls, conversation history, rate-limit bucket
 | `TWILIO_PHONE_NUMBER` | When `TWILIO_MOCK_MODE=false` | E.164. May be blank in mock mode. |
 | `PUBLIC_DOMAIN` | Always | Hostname or `hostname:port`, optional port. No scheme, path, or trailing slash. Example: `abc.ngrok-free.app`. |
 | `TWILIO_MOCK_MODE` | No | Boolean, default `true`. `true` disables all Twilio API calls and uses simulated outbound calls and SMS. |
+| `GITHUB_TOKEN` | No | Optional GitHub token. Blank disables GitHub issue sync. |
+| `GITHUB_REPO` | No | Optional GitHub repository in `owner/repo` format. Blank disables GitHub issue sync. |
 
 Guardrail defaults live in `GuardrailSettings` in `app/config.py`. They are not environment variables.
 
@@ -107,6 +110,8 @@ class Incident(StrictOutput):
     status: IncidentStatus
     created_at: datetime
     updated_at: datetime
+    github_issue_url: str | None     # max 500 chars; null when sync is off
+    github_issue_number: int | None  # >= 1; null when sync is off
 
 class CallRecord(StrictOutput):
     id: str                         # internal UUID4 string
@@ -120,6 +125,8 @@ class CallRecord(StrictOutput):
     started_at: datetime
     connected_at: datetime | None
     ended_at: datetime | None
+    returning_caller: bool = False   # true when this number has prior calls
+    prior_call_count: int = 0        # completed calls before this one
 
 class OutboundCallRequest(StrictInput):
     to_number: str                  # E164
@@ -150,8 +157,11 @@ Custom errors use `{"detail": {"code": "...", "message": "..."}}`. FastAPI valid
 Tables created at startup:
 
 - `calls`: all `CallRecord` columns; `id` primary key; `provider_call_sid` unique.
-- `incidents`: all `Incident` columns except derived values; `id` primary key.
+- `incidents`: all `Incident` columns except derived values; `id` primary key; plus internal `caller_number` for caller association.
 - `counters`: monotonic incident sequence. IDs are `INC-` plus a zero-padded 3-digit minimum number (`INC-001`, `INC-002`, ...). Numbers are never reused.
+- `caller_profiles`: `caller_number` (normalized E.164 primary key), `last_call_at`, `call_count`, `last_summary`, `last_incident_id`.
+
+Startup migrates existing databases with `ALTER TABLE` for new `incidents` and `calls` columns.
 
 Invariant: at most one incident per `service_name` has a status other than `resolved`. Enforce it inside the same `BEGIN IMMEDIATE` transaction that allocates an ID and upserts the incident.
 
@@ -225,6 +235,14 @@ Result: `Incident`. Upsert key is `service_name`; there is no `incident_id` argu
 
 On success, commit, then broadcast `incident.updated` with the returned `Incident`.
 
+GitHub sync when `GITHUB_TOKEN` and `GITHUB_REPO` are set, using async `httpx` with a 5-second timeout:
+
+- New incident: `POST https://api.github.com/repos/{owner}/{repo}/issues` with title `[SEV-X] INC-XXX: <title>`, a Markdown body (service, severity, status, summary, timestamp), and labels `[severity, service_name]`. Store and return `github_issue_url` and `github_issue_number`.
+- Existing incident with `github_issue_number`: `POST .../issues/{num}/comments` with the update. If `status == "resolved"`, also `PATCH .../issues/{num}` with `{"state": "closed"}`.
+- Missing credentials or GitHub API failures log a warning and never fail the tool. `github_issue_url` stays null when issue creation fails.
+
+Caller memory: `create_or_update_incident` associates the active call's normalized caller number with the incident.
+
 ### 4.3 `send_sms_summary(to_number, incident_id, message)`
 
 ```python
@@ -242,6 +260,7 @@ class SendSmsSummaryResult(StrictOutput):
 ```
 
 - `incident_id` must exist in SQLite, regardless of incident status. Otherwise return `incident_not_found`.
+- When the incident has `github_issue_url`, append `Issue: <url>` to the SMS text and keep it within 320 characters.
 - Mock mode: make no network call. Log the SMS at INFO. Use SID `MOCK-SM-` plus 12 uppercase hex characters and status `mock_sent`.
 - Real mode: send through the Twilio gateway. On success return its SID with status `accepted`. On failure return `sms_send_failed`.
 - On success, emit `sms.updated` (see section 6) for both modes, then return the result.
@@ -369,8 +388,12 @@ The prompt is rebuilt for every completion and tells the model to:
 - Spell out acronyms and symbols: `API` becomes `A P I`, `SMS` becomes `S M S`, `SEV1` becomes `severity one`, `P95` becomes `P ninety five`, `INC-001` becomes `incident one`, `ms` becomes `milliseconds`, `%` becomes `percent`.
 - When a tool is needed, emit only the tool call with no spoken preamble. The server sends the acknowledgment.
 - If a tool was used, the final answer is one sentence. Without a tool, it may be two.
+- Include the incident's `github_issue_url` in SMS tool messages, but never speak a URL aloud.
+- When `CALLER MEMORY` shows open incidents for a returning caller, greet the caller as returning and mention the open incident first.
 
-System context includes call ID, caller number, call direction, current UTC time, and the known service list. Tool-call rounds and tool results are normal OpenAI chat messages.
+System context includes call ID, caller number, call direction, current UTC time, the known service list, and a compact `CALLER MEMORY` block (prior call count, last call summary, and open incidents for that caller). Tool-call rounds and tool results are normal OpenAI chat messages.
+
+When a voice session starts (`setup` or mock outbound call), SignalRoom loads caller memory for the normalized caller number. When the call finishes (`hangup`, `max_duration`, or `mock_complete`), it stores a one-sentence `last_summary`, increments `call_count`, and records `last_incident_id`.
 
 ### 7.3 Turn flow
 

@@ -74,6 +74,8 @@ The CLI connects to `ws://localhost:8000/ws/voice`. Type a prompt to talk to the
 | `TWILIO_AUTH_TOKEN` | empty | Required when `TWILIO_MOCK_MODE=false`. |
 | `TWILIO_PHONE_NUMBER` | empty | E.164 number. Required when `TWILIO_MOCK_MODE=false`. |
 | `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated browser origins allowed to call the API. |
+| `GITHUB_TOKEN` | empty | Optional GitHub token for incident issue sync. |
+| `GITHUB_REPO` | empty | Optional GitHub repository in `owner/repo` format for incident issue sync. |
 
 ### Frontend
 

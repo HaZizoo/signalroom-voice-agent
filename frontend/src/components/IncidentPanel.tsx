@@ -59,6 +59,17 @@ export function IncidentPanel({ incidents, smsLog }: IncidentPanelProps) {
                     {incident.service_name}
                   </span>
                   <span>Updated {formatClock(incident.updated_at)}</span>
+                  {incident.github_issue_url &&
+                    /^https?:\/\//i.test(incident.github_issue_url) && (
+                      <a
+                        href={incident.github_issue_url}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 rounded-full border border-slate-600 bg-slate-800/80 px-2 py-0.5 font-mono text-[10px] text-slate-200 transition hover:border-cyan-400/60 hover:text-cyan-200"
+                      >
+                        GitHub #{incident.github_issue_number ?? 'issue'} ↗
+                      </a>
+                    )}
                 </div>
 
                 <p className="mt-2 break-words text-xs leading-relaxed text-slate-300">
