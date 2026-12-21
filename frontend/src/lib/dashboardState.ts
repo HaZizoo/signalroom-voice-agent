@@ -58,6 +58,30 @@ export function addSms(entries: SmsLogEntry[], sms: SmsUpdated): SmsLogEntry[] {
   return [{ id: makeId(), sms }, ...entries].slice(0, MAX_SMS_ENTRIES);
 }
 
+function finalizeStreamingAgent(entries: TranscriptEntry[], callId?: string): TranscriptEntry[] {
+  let changed = false;
+  const updated = entries.map((entry) => {
+    if (
+      entry.kind !== 'message' ||
+      entry.role !== 'agent' ||
+      entry.final ||
+      (callId !== undefined && entry.callId !== callId)
+    ) {
+      return entry;
+    }
+    changed = true;
+    return { ...entry, final: true };
+  });
+  return changed ? updated : entries;
+}
+
+export function finalizeCallTranscript(
+  entries: TranscriptEntry[],
+  callId: string,
+): TranscriptEntry[] {
+  return finalizeStreamingAgent(entries, callId);
+}
+
 export function applyTranscript(entries: TranscriptEntry[], chunk: TranscriptChunk): TranscriptEntry[] {
   const interrupted = chunk.interrupted;
   const text = interrupted ? chunk.text.trim() || '[Interrupted]' : chunk.text;
@@ -81,6 +105,7 @@ export function applyTranscript(entries: TranscriptEntry[], chunk: TranscriptChu
     return [...entries.slice(0, -1), merged].slice(-MAX_TRANSCRIPT_ENTRIES);
   }
 
+  const base = chunk.role === 'agent' ? finalizeStreamingAgent(entries) : entries;
   const entry: TranscriptMessageEntry = {
     kind: 'message',
     id: makeId(),
@@ -91,7 +116,7 @@ export function applyTranscript(entries: TranscriptEntry[], chunk: TranscriptChu
     final: chunk.final,
     interrupted,
   };
-  return [...entries, entry].slice(-MAX_TRANSCRIPT_ENTRIES);
+  return [...base, entry].slice(-MAX_TRANSCRIPT_ENTRIES);
 }
 
 export function applyToolStarted(entries: TranscriptEntry[], started: ToolStarted): TranscriptEntry[] {
@@ -107,7 +132,7 @@ export function applyToolStarted(entries: TranscriptEntry[], started: ToolStarte
     result: null,
     error: null,
   };
-  return [...entries, entry].slice(-MAX_TRANSCRIPT_ENTRIES);
+  return [...finalizeStreamingAgent(entries), entry].slice(-MAX_TRANSCRIPT_ENTRIES);
 }
 
 export function applyToolCompleted(

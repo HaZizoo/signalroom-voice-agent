@@ -49,7 +49,13 @@ logger = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "signalroom.db"
-MOCK_PROMPT = "Check the health of checkout-api and tell me what is wrong."
+
+def mock_prompt_for(to_number: str | None) -> str:
+    recipient = to_number or "me"
+    return (
+        "Diagnose payments-worker, open a SEV-1 incident for it, "
+        f"and send an SMS summary to {recipient}."
+    )
 
 __all__ = ["app", "create_app", "ToolRuntime"]
 
@@ -202,19 +208,20 @@ def create_app(
             await state.broadcast("call.updated", connected)
 
             turn_id = str(uuid.uuid4())
+            prompt = mock_prompt_for(connected.to_number)
             await state.broadcast(
                 "transcript.chunk",
                 TranscriptChunkData(
                     call_id=live.call_id,
                     turn_id=turn_id,
                     role="caller",
-                    text=MOCK_PROMPT,
+                    text=prompt,
                     final=True,
                     interrupted=False,
                 ),
             )
             sink = SimulatedRelaySink()
-            turn = agent.start_turn(live, MOCK_PROMPT, sink, turn_id=turn_id)
+            turn = agent.start_turn(live, prompt, sink, turn_id=turn_id)
             if turn.task is not None:
                 try:
                     await turn.task

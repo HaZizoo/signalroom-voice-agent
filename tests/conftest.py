@@ -39,7 +39,10 @@ from app.voice_agent import LLMTextDelta, LLMToolCallDelta  # noqa: E402
 
 MOCK_CALL_SID_RE = re.compile(r"^MOCK-CA-[0-9A-F]{12}$")
 MOCK_SMS_SID_RE = re.compile(r"^MOCK-SM-[0-9A-F]{12}$")
-MOCK_PROMPT = "Check the health of checkout-api and tell me what is wrong."
+MOCK_PROMPT = (
+    "Diagnose payments-worker, open a SEV-1 incident for it, "
+    "and send an SMS summary to +15550100002."
+)
 
 
 @pytest.fixture(scope="session", autouse=True)

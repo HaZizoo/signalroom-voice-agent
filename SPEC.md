@@ -285,7 +285,7 @@ Rate-limit attempts count once accepted at step 2, including mock calls and real
 **Mock call simulation** runs as an `asyncio` background task after the `202` response. It produces no audio.
 
 1. Move the call to `in_progress`, set `connected_at=now`, commit, and broadcast `call.updated`.
-2. Run one normal voice-agent turn for the fixed caller text `Check the health of checkout-api and tell me what is wrong.` Broadcast the caller transcript. Use a simulated relay sink that records but discards Twilio text frames. Agent tokens, tool events, incidents, SMS, and fallbacks use the normal code path and dashboard broadcasts.
+2. Run one normal voice-agent turn for the caller text `Diagnose payments-worker, open a SEV-1 incident for it, and send an SMS summary to <requested number>.` Broadcast the caller transcript. Use a simulated relay sink that records but discards Twilio text frames. Agent tokens, tool events, incidents, SMS, and fallbacks use the normal code path and dashboard broadcasts.
 3. After the turn and any in-flight tool finish, set status `completed`, `end_reason="mock_complete"`, `ended_at=now`, commit, and broadcast `call.updated`. An LLM timeout still ends the call this way after the fallback.
 
 ### 5.2 `WS /ws/voice`

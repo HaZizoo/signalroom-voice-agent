@@ -3,6 +3,11 @@ import type { DashboardEvent } from '../types';
 
 export type ConnectionStatus = 'connected' | 'reconnecting';
 
+export interface DashboardConnection {
+  status: ConnectionStatus;
+  epoch: number;
+}
+
 export function dashboardSocketUrl(apiBaseUrl: string): string {
   const url = new URL(apiBaseUrl);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -15,8 +20,9 @@ export function dashboardSocketUrl(apiBaseUrl: string): string {
 export function useDashboard(
   apiBaseUrl: string,
   onEvent: (event: DashboardEvent) => void,
-): ConnectionStatus {
+): DashboardConnection {
   const [status, setStatus] = useState<ConnectionStatus>('reconnecting');
+  const [epoch, setEpoch] = useState(0);
   const onEventRef = useRef(onEvent);
 
   useEffect(() => {
@@ -50,6 +56,7 @@ export function useDashboard(
         if (disposed) return;
         attempt = 0;
         setStatus('connected');
+        setEpoch((value) => value + 1);
       };
 
       socket.onmessage = (message: MessageEvent) => {
@@ -93,5 +100,5 @@ export function useDashboard(
     };
   }, [apiBaseUrl]);
 
-  return status;
+  return { status, epoch };
 }

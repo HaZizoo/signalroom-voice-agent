@@ -9,6 +9,7 @@ import {
   applyToolCompleted,
   applyToolStarted,
   applyTranscript,
+  finalizeCallTranscript,
   sortCalls,
   sortIncidents,
   upsertCall,
@@ -51,6 +52,9 @@ export default function App() {
         break;
       case 'call.updated':
         setCalls((previous) => upsertCall(previous, event.data));
+        if (event.data.status === 'completed' || event.data.status === 'failed') {
+          setTranscript((previous) => finalizeCallTranscript(previous, event.data.id));
+        }
         break;
       case 'incident.updated':
         setIncidents((previous) => upsertIncident(previous, event.data));
@@ -70,7 +74,10 @@ export default function App() {
     }
   }, []);
 
-  const connection = useDashboard(API_BASE_URL, handleEvent);
+  const { status: connection, epoch: connectionEpoch } = useDashboard(
+    API_BASE_URL,
+    handleEvent,
+  );
 
   useEffect(() => {
     const controller = new AbortController();
@@ -93,22 +100,14 @@ export default function App() {
         setCalls(sortCalls(callsResult.value.calls ?? []));
       }
       if (healthResult.status === 'fulfilled') {
-        setMockMode(healthResult.value.twilio_mock_mode);
+        const mock = healthResult.value.twilio_mock_mode;
+        setMockMode(typeof mock === 'boolean' ? mock : null);
       }
     }
 
     void hydrate();
     return () => controller.abort();
-  }, []);
-
-  useEffect(() => {
-    if (connection !== 'connected') return;
-    const controller = new AbortController();
-    fetchJson<HealthResponse>(`${API_BASE_URL}/health`, controller.signal)
-      .then((health) => setMockMode(health.twilio_mock_mode))
-      .catch(() => undefined);
-    return () => controller.abort();
-  }, [connection]);
+  }, [connectionEpoch]);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
