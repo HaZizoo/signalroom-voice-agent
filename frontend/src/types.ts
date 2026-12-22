@@ -119,23 +119,44 @@ export interface SmsReceived {
   received_at: string;
 }
 
+export interface Escalation {
+  call_sid: string;
+  caller_number: string | null;
+  incident_id: string | null;
+  reason: string;
+  summary: string;
+  created_at: string;
+}
+
+export interface CallReconnected {
+  call_id: string;
+  provider_call_sid: string;
+  session_id: string | null;
+  restored_history_messages: number;
+  pending_rollback: string | null;
+  reconnected_at: string;
+}
+
 export interface SnapshotData {
   calls: CallRecord[];
   incidents: Incident[];
   services?: ServiceState[];
+  escalations?: Escalation[];
   twilio_mock_mode?: boolean;
 }
 
 export type DashboardEvent =
   | { type: 'snapshot'; data: SnapshotData }
   | { type: 'call.updated'; data: CallRecord }
+  | { type: 'call.reconnected'; data: CallReconnected }
   | { type: 'transcript.chunk'; data: TranscriptChunk }
   | { type: 'tool.started'; data: ToolStarted }
   | { type: 'tool.completed'; data: ToolCompleted }
   | { type: 'incident.updated'; data: Incident }
   | { type: 'sms.updated'; data: SmsUpdated }
   | { type: 'sms.received'; data: SmsReceived }
-  | { type: 'service.updated'; data: ServiceState };
+  | { type: 'service.updated'; data: ServiceState }
+  | { type: 'escalation.created'; data: Escalation };
 
 export interface TranscriptMessageEntry {
   kind: 'message';

@@ -12,6 +12,21 @@ E164_PATTERN = re.compile(r"^\+[1-9][0-9]{7,14}$")
 DOMAIN_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
 GITHUB_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
+# ConversationRelay tuning defaults (Deepgram Flux + ElevenLabs v4 Turbo).
+# ElevenLabs v4/v4_turbo voices reject numeric speed multipliers other than 1.0,
+# so the voice value must never get a speed suffix appended.
+DEFAULT_TRANSCRIPTION_PROVIDER = "Deepgram"
+DEFAULT_SPEECH_MODEL = "flux"
+DEFAULT_EOT_THRESHOLD = "0.8"
+DEFAULT_SPEECH_TIMEOUT = "3000"
+DEFAULT_TTS_PROVIDER = "ElevenLabs"
+DEFAULT_TTS_VOICE = "UgBBYS2sOqTuMpoF3BR0-v4_turbo"
+DEFAULT_INTERRUPT_SENSITIVITY = "medium"
+DEFAULT_IGNORE_BACKCHANNEL = True
+DEFAULT_SPEECH_HINTS = (
+    "payments-worker,checkout-api,auth-gateway,SEV-1,SEV-2,SignalRoom,rollback,INC-001"
+)
+
 
 class GuardrailSettings(BaseModel):
     """Hard limits for calls, outbound dialing, and LLM work."""
@@ -46,10 +61,24 @@ class Settings(BaseSettings):
     twilio_auth_token: SecretStr = SecretStr("")
     twilio_phone_number: str = ""
     public_domain: str = Field(min_length=1)
+    public_base_url: str = ""
     twilio_mock_mode: bool = True
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     github_token: SecretStr = SecretStr("")
     github_repo: str = ""
+
+    # ConversationRelay tuning (Deepgram Flux transcription, ElevenLabs v4 Turbo TTS)
+    twilio_transcription_provider: str = DEFAULT_TRANSCRIPTION_PROVIDER
+    twilio_speech_model: str = DEFAULT_SPEECH_MODEL
+    twilio_eot_threshold: str = DEFAULT_EOT_THRESHOLD
+    twilio_speech_timeout: str = DEFAULT_SPEECH_TIMEOUT
+    twilio_tts_provider: str = DEFAULT_TTS_PROVIDER
+    twilio_tts_voice: str = DEFAULT_TTS_VOICE
+    twilio_interrupt_sensitivity: str = DEFAULT_INTERRUPT_SENSITIVITY
+    twilio_ignore_backchannel: bool = DEFAULT_IGNORE_BACKCHANNEL
+    twilio_speech_hints: str = DEFAULT_SPEECH_HINTS
+    twilio_validate_signatures: bool = True
+    escalation_phone_number: str = ""
 
     @property
     def cors_origin_list(self) -> list[str]:
@@ -60,6 +89,14 @@ class Settings(BaseSettings):
         return bool(self.github_token.get_secret_value().strip()) and bool(
             GITHUB_REPO_PATTERN.fullmatch(self.github_repo)
         )
+
+    @property
+    def public_http_base(self) -> str:
+        """Public HTTPS base URL used to rebuild Twilio-signed request URLs."""
+
+        if self.public_base_url:
+            return self.public_base_url.rstrip("/")
+        return f"https://{self.public_domain}"
 
     @field_validator("openai_api_key")
     @classmethod
@@ -94,8 +131,62 @@ class Settings(BaseSettings):
                 raise ValueError("PUBLIC_DOMAIN port must be between 1 and 65535.")
         return value
 
+    @field_validator("public_base_url")
+    @classmethod
+    def _validate_public_base_url(cls, value: str) -> str:
+        if not value:
+            return value
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("PUBLIC_BASE_URL must be a valid http:// or https:// URL.")
+        return value.rstrip("/")
+
+    @field_validator(
+        "twilio_transcription_provider",
+        "twilio_speech_model",
+        "twilio_tts_provider",
+        "twilio_tts_voice",
+        "twilio_interrupt_sensitivity",
+        "twilio_eot_threshold",
+        "twilio_speech_timeout",
+    )
+    @classmethod
+    def _validate_twilio_tuning_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Twilio ConversationRelay tuning values must not be empty.")
+        return value.strip()
+
+    @field_validator("twilio_eot_threshold")
+    @classmethod
+    def _validate_eot_threshold(cls, value: str) -> str:
+        try:
+            numeric = float(value)
+        except ValueError as exc:
+            raise ValueError("TWILIO_EOT_THRESHOLD must be a number between 0 and 1.") from exc
+        if not 0.0 < numeric <= 1.0:
+            raise ValueError("TWILIO_EOT_THRESHOLD must be a number between 0 and 1.")
+        return value
+
+    @field_validator("twilio_speech_timeout")
+    @classmethod
+    def _validate_speech_timeout(cls, value: str) -> str:
+        if value.lower() == "auto":
+            return value
+        if not value.isdigit() or int(value) <= 0:
+            raise ValueError("TWILIO_SPEECH_TIMEOUT must be a positive millisecond value or auto.")
+        return value
+
+    @field_validator("escalation_phone_number")
+    @classmethod
+    def _validate_escalation_phone(cls, value: str) -> str:
+        if value and not E164_PATTERN.fullmatch(value):
+            raise ValueError("ESCALATION_PHONE_NUMBER must be E.164 when set.")
+        return value
+
     @model_validator(mode="after")
     def _validate_twilio_requirements(self) -> "Settings":
+        if "twilio_validate_signatures" not in self.model_fields_set:
+            self.twilio_validate_signatures = not self.twilio_mock_mode
         if self.twilio_mock_mode:
             return self
         if not self.twilio_account_sid:

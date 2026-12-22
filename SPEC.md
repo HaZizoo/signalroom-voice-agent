@@ -63,6 +63,18 @@ Run Uvicorn with one worker. Live calls, conversation history, rate-limit bucket
 | `TWILIO_MOCK_MODE` | No | Boolean, default `true`. `true` disables all Twilio API calls and uses simulated outbound calls and SMS. |
 | `GITHUB_TOKEN` | No | Optional GitHub token. Blank disables GitHub issue sync. |
 | `GITHUB_REPO` | No | Optional GitHub repository in `owner/repo` format. Blank disables GitHub issue sync. |
+| `PUBLIC_BASE_URL` | No | Optional public `https://` base URL used to rebuild Twilio-signed request URLs. Default `https://{PUBLIC_DOMAIN}`. |
+| `TWILIO_TRANSCRIPTION_PROVIDER` | No | Default `Deepgram`. |
+| `TWILIO_SPEECH_MODEL` | No | Default `flux`. |
+| `TWILIO_EOT_THRESHOLD` | No | Default `0.8`. |
+| `TWILIO_SPEECH_TIMEOUT` | No | Default `3000` (milliseconds) or `auto`. |
+| `TWILIO_TTS_PROVIDER` | No | Default `ElevenLabs`. |
+| `TWILIO_TTS_VOICE` | No | Default `UgBBYS2sOqTuMpoF3BR0-v4_turbo`. ElevenLabs v4/v4_turbo never gets a numeric speed suffix. |
+| `TWILIO_INTERRUPT_SENSITIVITY` | No | Default `medium`. |
+| `TWILIO_IGNORE_BACKCHANNEL` | No | Boolean, default `true`. |
+| `TWILIO_SPEECH_HINTS` | No | Default `payments-worker,checkout-api,auth-gateway,SEV-1,SEV-2,SignalRoom,rollback,INC-001`. |
+| `TWILIO_VALIDATE_SIGNATURES` | No | Boolean. Default `true` when `TWILIO_MOCK_MODE=false`, `false` when `TWILIO_MOCK_MODE=true`. |
+| `ESCALATION_PHONE_NUMBER` | No | Optional E.164 handoff number. Default blank. |
 
 Guardrail defaults live in `GuardrailSettings` in `app/config.py`. They are not environment variables.
 
@@ -471,3 +483,82 @@ Required coverage:
 - **Tools:** all five diagnostic fixtures; unknown service nulls; incident create, update, resolve, ID sequence, and the one-active-per-service rule; resolving a missing incident fails; SMS mock logs and emits `sms.updated`; missing incident fails.
 - **Voice:** invalid first frame closes `1008`; setup, prompt, and `last=false` handling; sanitized speech with at most two sentences and correct `last` flags; ack before first tool; diagnostic, incident, and SMS tool flow; interrupt cancels the LLM stream, suppresses later tokens, leaves no new tool calls, and emits the interrupted marker only when required.
 - **Guardrails:** fourth outbound attempt in the window returns `429` with `Retry-After`; max-duration sends the closing sentence, `end`, close `1000`, and `completed`/`max_duration`; LLM delay longer than the timeout sends `FALLBACK_MESSAGE` with `last=true` and keeps the call open; mock and real-failure attempts count toward the limit.
+
+## 11. Week 3: Telephony prep, reconnect, and escalation
+
+### 11.1 ConversationRelay tuning
+
+`Settings` adds the `TWILIO_*` tuning variables listed in section 2. Defaults target Deepgram Flux transcription and ElevenLabs v4 Turbo (`UgBBYS2sOqTuMpoF3BR0-v4_turbo`). ElevenLabs v4/v4_turbo rejects numeric speed multipliers other than 1.0, so SignalRoom never appends a speed suffix to `voice`.
+
+`POST /twiml` renders `<ConversationRelay>` with these attributes (this supersedes the minimal snippet in section 5.1):
+
+```xml
+<ConversationRelay url="wss://{PUBLIC_DOMAIN}/ws/voice"
+  welcomeGreeting="SignalRoom here. Tell me what is happening."
+  transcriptionProvider="Deepgram" speechModel="flux"
+  eotThreshold="0.8" speechTimeout="3000"
+  ttsProvider="ElevenLabs" voice="UgBBYS2sOqTuMpoF3BR0-v4_turbo"
+  interruptSensitivity="medium" ignoreBackchannel="true"
+  hints="payments-worker,checkout-api,auth-gateway,SEV-1,SEV-2,SignalRoom,rollback,INC-001"
+  dtmfDetection="true" reportInputDuringAgentSpeech="dtmf"
+  echoPromptFiltering="true" applicationReconnect="true" />
+```
+
+Empty `hints` omits the `hints` attribute. No `action` attribute is rendered.
+
+### 11.2 `X-Twilio-Signature` validation
+
+`app/twilio_security.py` validates `X-Twilio-Signature` with `twilio.request_validator.RequestValidator(TWILIO_AUTH_TOKEN)` using the full public URL and the Twilio form params or empty WS params:
+
+- `POST /twiml`: signature checked over `PUBLIC_BASE_URL` (or `https://{PUBLIC_DOMAIN}`) + request path + query string and parsed form params. Invalid or missing signature returns `403` with code `invalid_signature`.
+- `POST /sms/inbound`: form-encoded Twilio webhooks are validated the same way in live mode. When signature validation is enabled, JSON replies are rejected with `403` `invalid_signature` so unsigned JSON cannot resolve incidents. JSON replies still work in mock mode or when `TWILIO_VALIDATE_SIGNATURES=false`.
+- `WebSocket /ws/voice`: `X-Twilio-Signature` is checked against the exact `wss://{PUBLIC_DOMAIN}/ws/voice` URL configured in TwiML, with no trailing slash mismatch. Invalid or missing signature closes the socket with code `1008` before any setup frame is processed.
+
+Checks are bypassed when `TWILIO_MOCK_MODE=true` or `TWILIO_VALIDATE_SIGNATURES=false`. `TWILIO_VALIDATE_SIGNATURES` defaults to `true` in live mode and `false` in mock mode.
+
+### 11.3 WebSocket reconnect
+
+`setup` frames may include `connectionType`. When it equals `reconnect` and a live session for `callSid` is still held, SignalRoom restores the prior conversation history and pending rollback state, keeps the original `connected_at` for the duration budget, logs the reconnect, and broadcasts `call.reconnected` to `/ws/dashboard`:
+
+```json
+{"call_id": "...", "provider_call_sid": "CA...", "session_id": "VX...", "restored_history_messages": 4, "pending_rollback": "payments-worker", "reconnected_at": "2026-12-22T12:00:00.000Z"}
+```
+
+A clean disconnect still marks the call `completed`/`hangup` (or `failed`/`ws_error` on server error) and broadcasts `call.updated`, but the `LiveCall` session and pending rollback stay in memory for a 300-second grace window. When the window expires, the session is removed and pending rollback is cleared. A reconnect setup cancels the grace timer, preserves the original `returning_caller` and `prior_call_count`, and resumes with no duplicate greeting (the TwiML `welcomeGreeting` is sent only by Twilio on the first connect). Caller memory is recorded once per call: the reconnect completion updates the summary without incrementing `call_count` again. Calls ended by max-duration or silence timeout are not parked for reconnect.
+
+### 11.4 Warm human handoff (`escalate_to_human`)
+
+New tool `escalate_to_human(reason, incident_id?, summary)`:
+
+```python
+class EscalateToHumanArgs(StrictInput):
+    reason: str                     # 1..300 chars
+    incident_id: str | None         # optional INC-...; defaults to caller's open incident
+    summary: str = ""               # optional, max 1000 chars; defaults to reason
+
+class EscalateToHumanResult(StrictOutput):
+    status: Literal["escalated"]
+    call_sid: str
+    caller_number: str | None
+    incident_id: str | None
+    reason: str
+    summary: str
+    handoff_phone_number: str | None   # from ESCALATION_PHONE_NUMBER when set
+    created_at: datetime
+```
+
+The system prompt tells SignalRoom to invoke `escalate_to_human` when a caller asks for a human engineer, expresses frustration, or hits a policy guardrail. Hand off, never hang up: the tool never ends the call.
+
+- Persists a row in the `escalations` table (`call_sid`, `caller_number`, `incident_id`, `reason`, `summary`, `created_at`), created for new and existing databases.
+- Links to the explicit `incident_id`, or the caller's latest open incident when omitted. An explicit unknown `incident_id` returns `incident_not_found`.
+- Broadcasts `escalation.created` with the `Escalation` fields `call_sid`, `caller_number`, `incident_id`, `reason`, `summary`, `created_at` after commit.
+- When `ESCALATION_PHONE_NUMBER` is set, includes it as `handoff_phone_number` in the tool result and adds a **Handoff number** line to the GitHub comment.
+- When the linked incident has a `github_issue_number` and GitHub is configured, posts an escalation handoff comment to that issue in an asynchronous background task. Failures log a warning and never fail the tool.
+- `snapshot` on `/ws/dashboard` also includes recent `escalations` (`list` newest first, capped at 100).
+- Frontend: the Active Call card shows an amber `ESCALATED` badge and the handoff reason; the live transcript tool card for `escalate_to_human` uses amber styling, an `ESCALATED` badge, and shows the handoff reason and summary.
+
+Dashboard event types added in Week 3: `call.reconnected` and `escalation.created`.
+
+### 11.5 Week 3 tests
+
+`tests/test_week3.py` covers: tuning defaults and toggles; `/twiml` Deepgram `flux`, `eotThreshold`, `speechTimeout=3000`, ElevenLabs `-v4_turbo` voice, `ignoreBackchannel`, and `hints`; `X-Twilio-Signature` rejecting missing/invalid signatures with `403` on `/twiml`, form and JSON `/sms/inbound`, and WS close `1008`, and accepting valid signatures in live mode while bypassing mock mode or disabled validation; `/ws/voice` reconnect preserving conversation turns, caller identity, and pending rollback, broadcasting `call.reconnected`, continuing without a duplicate greeting, and counting the call once in caller memory; reconnect grace-window expiry clearing the session and pending rollback; `escalate_to_human` persisting the handoff brief in SQLite, broadcasting `escalation.created`, including the configured handoff number, and posting the mocked GitHub issue comment.

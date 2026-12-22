@@ -24,6 +24,7 @@ from app.models import (
     SILENCE_CHECK_IN,
     SILENCE_HANGUP_MESSAGE,
     CallListResponse,
+    CallReconnectedData,
     ChaosTriggerRequest,
     ChaosTriggerResponse,
     CreateOrUpdateIncidentArgs,
@@ -59,6 +60,12 @@ from app.twilio_client import (
     build_twiml,
     make_gateway,
     parse_relay_event,
+    voice_ws_url,
+)
+from app.twilio_security import (
+    is_valid_twilio_signature,
+    public_request_url,
+    signature_validation_enabled,
 )
 from app.voice_agent import OpenAILLMClient, VoiceAgent
 
@@ -127,11 +134,14 @@ async def _record_caller_memory(state: AppState, live: LiveCall) -> None:
         return
     latest = await state.latest_incident_for_caller(live.caller_number)
     summary = _build_call_summary(live, latest)
+    already_recorded = live.memory_recorded
     await state.record_call_memory(
         live.caller_number,
         summary=summary,
         incident_id=latest.id if latest is not None else None,
+        increment=not already_recorded,
     )
+    live.memory_recorded = True
 
 
 def create_app(
@@ -152,7 +162,12 @@ def create_app(
         )
     else:
         github_client = github
-    state = AppState(db_path or _default_db_path(), guardrails, github=github_client)
+    state = AppState(
+        db_path or _default_db_path(),
+        guardrails,
+        github=github_client,
+        escalation_phone_number=settings.escalation_phone_number or None,
+    )
     gateway = twilio if twilio is not None else make_gateway(settings, guardrails)
     llm_client = llm if llm is not None else OpenAILLMClient(settings, guardrails)
     agent = VoiceAgent(state=state, gateway=gateway, llm=llm_client, guardrails=guardrails)
@@ -385,8 +400,29 @@ def create_app(
         )
 
     @app.post("/twiml")
-    async def twiml() -> Response:
-        return Response(content=build_twiml(settings.public_domain), media_type="application/xml")
+    async def twiml(request: Request) -> Response:
+        if signature_validation_enabled(settings):
+            try:
+                form = await request.form()
+            except Exception:
+                form = {}
+            params = {str(key): str(value) for key, value in form.items()}
+            if not is_valid_twilio_signature(
+                settings,
+                public_request_url(settings, request),
+                params,
+                request.headers.get("x-twilio-signature"),
+            ):
+                raise HTTPException(
+                    status_code=403,
+                    detail=_error_detail(
+                        "invalid_signature", "Invalid Twilio request signature."
+                    ),
+                )
+        return Response(
+            content=build_twiml(settings.public_domain, settings),
+            media_type="application/xml",
+        )
 
     @app.get("/api/incidents", response_model=IncidentListResponse)
     async def list_incidents() -> IncidentListResponse:
@@ -428,6 +464,14 @@ def create_app(
         from_raw: Any = None
         body_raw: Any = None
         if "application/json" in content_type:
+            if signature_validation_enabled(settings):
+                raise HTTPException(
+                    status_code=403,
+                    detail=_error_detail(
+                        "invalid_signature",
+                        "Twilio SMS webhooks must be form-encoded and signed.",
+                    ),
+                )
             try:
                 payload = await request.json()
             except Exception:
@@ -440,6 +484,20 @@ def create_app(
                 form = await request.form()
             except Exception:
                 form = {}
+            if signature_validation_enabled(settings):
+                params = {str(key): str(value) for key, value in form.items()}
+                if not is_valid_twilio_signature(
+                    settings,
+                    public_request_url(settings, request),
+                    params,
+                    request.headers.get("x-twilio-signature"),
+                ):
+                    raise HTTPException(
+                        status_code=403,
+                        detail=_error_detail(
+                            "invalid_signature", "Invalid Twilio request signature."
+                        ),
+                    )
             from_raw = form.get("From") or form.get("from")
             body_raw = form.get("Body") or form.get("body")
         data = await _handle_inbound_sms(str(from_raw or ""), str(body_raw or ""))
@@ -552,6 +610,19 @@ def create_app(
     @app.websocket("/ws/voice")
     async def voice_socket(websocket: WebSocket) -> None:
         await websocket.accept()
+        if signature_validation_enabled(settings):
+            if not is_valid_twilio_signature(
+                settings,
+                voice_ws_url(settings.public_domain),
+                {},
+                websocket.headers.get("x-twilio-signature"),
+            ):
+                logger.warning("Rejected voice WebSocket with invalid Twilio signature")
+                try:
+                    await websocket.close(code=1008, reason="Invalid signature")
+                except Exception:
+                    pass
+                return
         sink: RelaySink = WebSocketRelaySink(websocket)
         live: LiveCall | None = None
         server_error: BaseException | None = None
@@ -576,20 +647,80 @@ def create_app(
                 pass
             return
 
+        connection_type = (first_event.connection_type or "").strip().lower()
+        wants_reconnect = connection_type == "reconnect"
+        restored = False
         try:
+            existing_live = await state.sessions.get(first_event.call_sid)
+            can_restore = wants_reconnect and existing_live is not None
             record = await state.setup_voice_call(
                 call_sid=first_event.call_sid,
                 session_id=first_event.session_id,
                 from_number=first_event.from_number,
                 to_number=first_event.to_number,
                 direction=first_event.direction,
+                preserve_connected_at=can_restore,
+                preserve_caller_history=can_restore,
             )
-            live = await state.sessions.create_or_get(record)
-            live.session_id = first_event.session_id
-            live.caller_memory = await state.get_caller_memory(live.caller_number)
-            live.silence_started_at = time.monotonic()
-            live.silence_prompted = False
+            if can_restore and existing_live is not None:
+                async with existing_live.close_lock:
+                    state.cancel_reconnect_grace(first_event.call_sid)
+                    for stale_task in (existing_live.timer_task, existing_live.silence_task):
+                        if stale_task is not None and not stale_task.done():
+                            stale_task.cancel()
+                    if existing_live.active_turn is not None:
+                        await agent.cancel(existing_live, "reconnect")
+                    live = existing_live
+                    live.call = record
+                    live.ended = False
+                    live.silence_closing = False
+                    live.active_turn = None
+                    live.session_id = first_event.session_id
+                    live.caller_memory = await state.get_caller_memory(live.caller_number)
+                    live.silence_started_at = time.monotonic()
+                    live.silence_prompted = False
+                    live.connection_generation += 1
+                    socket_generation = live.connection_generation
+                restored = True
+            else:
+                if existing_live is not None:
+                    state.cancel_reconnect_grace(first_event.call_sid)
+                    state.clear_pending_rollback(existing_live.call_id)
+                    await state.sessions.remove(first_event.call_sid)
+                live = await state.sessions.create_or_get(record)
+                live.session_id = first_event.session_id
+                live.caller_memory = await state.get_caller_memory(live.caller_number)
+                live.silence_started_at = time.monotonic()
+                live.silence_prompted = False
+                live.ended = False
+                live.silence_closing = False
+                live.connection_generation += 1
+                socket_generation = live.connection_generation
             await state.broadcast("call.updated", record)
+            if restored:
+                pending = state.get_pending_rollback(live.call_id)
+                logger.info(
+                    "Voice call %s reconnected with %d history messages (pending rollback=%s)",
+                    first_event.call_sid,
+                    len(live.history),
+                    pending or "none",
+                )
+                await state.broadcast(
+                    "call.reconnected",
+                    CallReconnectedData(
+                        call_id=live.call_id,
+                        provider_call_sid=live.provider_call_sid,
+                        session_id=live.session_id,
+                        restored_history_messages=len(live.history),
+                        pending_rollback=pending,
+                        reconnected_at=utcnow(),
+                    ),
+                )
+            elif wants_reconnect:
+                logger.info(
+                    "Voice call %s asked to reconnect but no live session was kept",
+                    first_event.call_sid,
+                )
         except Exception:
             logger.exception("Voice setup failed for %s", first_event.call_sid)
             try:
@@ -655,6 +786,7 @@ def create_app(
                 gateway=gateway,
                 call_id=live.call_id,
                 caller_number=live.caller_number,
+                call_sid=live.provider_call_sid,
             )
             arguments = {"service_name": pending, "confirmed": True}
             await state.broadcast(
@@ -780,7 +912,11 @@ def create_app(
 
         async def _duration_timer() -> None:
             try:
-                await asyncio.sleep(guardrails.max_call_seconds)
+                started_at = live.call.connected_at or live.call.started_at
+                elapsed = max(0.0, (utcnow() - started_at).total_seconds())
+                remaining = max(0.0, guardrails.max_call_seconds - elapsed)
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
                 await _close_for_max_duration()
             except asyncio.CancelledError:
                 return
@@ -844,14 +980,16 @@ def create_app(
                 state.clear_pending_rollback(live.call_id)
                 await state.sessions.remove(live.provider_call_sid)
 
-        live.timer_task = asyncio.create_task(
+        timer_task = asyncio.create_task(
             _duration_timer(),
             name=f"call-timer-{live.provider_call_sid[-6:]}",
         )
-        live.silence_task = asyncio.create_task(
+        live.timer_task = timer_task
+        silence_task = asyncio.create_task(
             _silence_timer(),
             name=f"silence-timer-{live.provider_call_sid[-6:]}",
         )
+        live.silence_task = silence_task
 
         try:
             while True:
@@ -909,10 +1047,25 @@ def create_app(
             server_error = exc
             logger.exception("Voice socket failed for %s", live.provider_call_sid)
         finally:
-            await _finalize_voice(live, server_error)
+            await _finalize_voice(
+                live, server_error, socket_generation, timer_task, silence_task
+            )
 
-    async def _finalize_voice(live: LiveCall, server_error: BaseException | None) -> None:
-        silence = live.silence_task
+    async def _finalize_voice(
+        live: LiveCall,
+        server_error: BaseException | None,
+        socket_generation: int,
+        timer_task: asyncio.Task[Any],
+        silence_task: asyncio.Task[Any],
+    ) -> None:
+        if live.connection_generation != socket_generation:
+            logger.info(
+                "Skipping finalize for %s because a newer socket owns the call",
+                live.provider_call_sid,
+            )
+            return
+        ended_before_disconnect = live.ended
+        silence = silence_task
         if silence is not None and not silence.done() and silence is not asyncio.current_task():
             if live.silence_closing:
                 try:
@@ -926,7 +1079,7 @@ def create_app(
                 except (asyncio.CancelledError, Exception):
                     pass
         if not live.ended:
-            timer = live.timer_task
+            timer = timer_task
             if timer is not None and not timer.done() and timer is not asyncio.current_task():
                 timer.cancel()
                 try:
@@ -935,6 +1088,8 @@ def create_app(
                     pass
 
         async with live.close_lock:
+            if live.connection_generation != socket_generation:
+                return
             if not live.ended:
                 live.ended = True
                 try:
@@ -970,8 +1125,17 @@ def create_app(
                     except Exception:
                         pass
 
-        state.clear_pending_rollback(live.call_id)
-        await state.sessions.remove(live.provider_call_sid)
+        if live.connection_generation != socket_generation:
+            return
+        if ended_before_disconnect:
+            state.clear_pending_rollback(live.call_id)
+            await state.sessions.remove(live.provider_call_sid)
+        else:
+            logger.info(
+                "Voice socket dropped for %s; keeping session for reconnect grace window",
+                live.provider_call_sid,
+            )
+            state.park_session_for_reconnect(live)
 
     return app
 

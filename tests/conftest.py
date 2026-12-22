@@ -244,8 +244,9 @@ def setup_frame(
     from_number: str = "+15550100001",
     to_number: str = "+15550100002",
     direction: str = "inbound",
+    connection_type: str | None = None,
 ) -> dict[str, Any]:
-    return {
+    frame: dict[str, Any] = {
         "type": "setup",
         "sessionId": f"VX{uuid.uuid4().hex}",
         "accountSid": "AC" + "0" * 32,
@@ -257,6 +258,9 @@ def setup_frame(
         "callStatus": "RINGING",
         "customParameters": {},
     }
+    if connection_type is not None:
+        frame["connectionType"] = connection_type
+    return frame
 
 
 def prompt_frame(text: str, *, last: bool = True) -> dict[str, Any]:

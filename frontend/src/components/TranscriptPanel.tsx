@@ -42,6 +42,17 @@ function summarizeResult(entry: ToolEntry): string {
     }
     case 'send_sms_summary':
       return `${String(result.status ?? '')} to ${String(result.to_number ?? '')} · ${String(result.provider_message_sid ?? '')}.`;
+    case 'escalate_to_human': {
+      const reason = typeof result.reason === 'string' ? result.reason : '';
+      const summary = typeof result.summary === 'string' ? result.summary : '';
+      const phone =
+        typeof result.handoff_phone_number === 'string' ? result.handoff_phone_number : '';
+      const base =
+        reason && summary && summary !== reason
+          ? `${reason} · ${summary}`
+          : reason || summary || 'Handed off to a human engineer.';
+      return phone ? `${base} · Handoff ${phone}` : base;
+    }
     default:
       return JSON.stringify(result);
   }
@@ -50,15 +61,19 @@ function summarizeResult(entry: ToolEntry): string {
 function ToolCard({ entry }: { entry: ToolEntry }) {
   const running = entry.status === 'running';
   const succeeded = entry.status === 'success';
+  const isEscalation = entry.name === 'escalate_to_human';
+  const escalationDone = isEscalation && succeeded;
 
   return (
     <div
       className={`rounded-lg border px-3 py-2.5 text-xs ${
-        running
-          ? 'border-cyan-500/40 bg-cyan-500/5'
-          : succeeded
-            ? 'border-emerald-500/30 bg-emerald-500/5'
-            : 'border-rose-500/40 bg-rose-500/5'
+        escalationDone
+          ? 'border-amber-400/50 bg-amber-400/10'
+          : running
+            ? 'border-cyan-500/40 bg-cyan-500/5'
+            : succeeded
+              ? 'border-emerald-500/30 bg-emerald-500/5'
+              : 'border-rose-500/40 bg-rose-500/5'
       }`}
     >
       <div className="flex flex-wrap items-center gap-2">
@@ -66,6 +81,11 @@ function ToolCard({ entry }: { entry: ToolEntry }) {
           Tool
         </span>
         <span className="font-mono font-semibold text-slate-100">{entry.name}</span>
+        {escalationDone && (
+          <span className="rounded border border-amber-400/60 bg-amber-400/20 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-amber-200">
+            ESCALATED
+          </span>
+        )}
         <span
           className={`ml-auto inline-flex items-center gap-1.5 font-mono text-[10px] uppercase ${
             running ? 'text-cyan-300' : succeeded ? 'text-emerald-300' : 'text-rose-300'
@@ -89,7 +109,13 @@ function ToolCard({ entry }: { entry: ToolEntry }) {
       </p>
       <p
         className={`mt-1 break-words text-[11px] leading-relaxed ${
-          running ? 'text-slate-400' : succeeded ? 'text-emerald-100' : 'text-rose-200'
+          escalationDone
+            ? 'text-amber-100'
+            : running
+              ? 'text-slate-400'
+              : succeeded
+                ? 'text-emerald-100'
+                : 'text-rose-200'
         }`}
       >
         {summarizeResult(entry)}

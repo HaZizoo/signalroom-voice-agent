@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
-import type { CallRecord } from '../types';
+import type { CallRecord, Escalation } from '../types';
 import {
   callStatusClasses,
   extractErrorMessage,
@@ -11,6 +11,7 @@ import {
 interface TriggerCallPanelProps {
   apiBaseUrl: string;
   calls: CallRecord[];
+  escalations: Record<string, Escalation>;
   phone: string;
   onPhoneChange: (value: string) => void;
   avgTtftMs: number | null;
@@ -19,6 +20,7 @@ interface TriggerCallPanelProps {
 export function TriggerCallPanel({
   apiBaseUrl,
   calls,
+  escalations,
   phone,
   onPhoneChange,
   avgTtftMs,
@@ -38,6 +40,9 @@ export function TriggerCallPanel({
     calls.find((call) => call.status === 'queued') ??
     calls[0] ??
     null;
+  const activeEscalation = activeCall
+    ? escalations[activeCall.provider_call_sid] ?? null
+    : null;
 
   let elapsedSeconds = 0;
   if (activeCall) {
@@ -174,8 +179,24 @@ export function TriggerCallPanel({
                 {activeCall.status}
               </span>
             )}
+            {activeEscalation && (
+              <span className="rounded-full border border-amber-400/60 bg-amber-400/20 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-amber-200">
+                ESCALATED
+              </span>
+            )}
           </div>
         </div>
+
+        {activeEscalation && (
+          <div className="mb-3 rounded-lg border border-amber-400/40 bg-amber-400/10 px-3 py-2">
+            <p className="text-[10px] font-semibold uppercase tracking-wide text-amber-300">
+              Escalated to human
+            </p>
+            <p className="mt-0.5 break-words text-xs leading-relaxed text-amber-100">
+              {activeEscalation.reason}
+            </p>
+          </div>
+        )}
 
         {activeCall === null ? (
           <p className="text-xs text-slate-500">No call yet. Start one with Call Me Now.</p>

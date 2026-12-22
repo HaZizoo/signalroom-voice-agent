@@ -229,6 +229,41 @@ class SendSmsSummaryResult(StrictOutput):
     status: Literal["accepted", "mock_sent"]
 
 
+class EscalateToHumanArgs(StrictInput):
+    reason: str = Field(min_length=1, max_length=300)
+    incident_id: str | None = Field(default=None, pattern=INCIDENT_ID_PATTERN)
+    summary: str = Field(default="", max_length=1000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _blank_incident_is_none(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("incident_id") == "":
+            cleaned = dict(data)
+            cleaned["incident_id"] = None
+            return cleaned
+        return data
+
+
+class Escalation(StrictOutput):
+    call_sid: str = Field(min_length=1)
+    caller_number: str | None = Field(default=None, max_length=64)
+    incident_id: str | None = Field(default=None, pattern=INCIDENT_ID_PATTERN)
+    reason: str = Field(min_length=1, max_length=300)
+    summary: str = Field(default="", max_length=1000)
+    created_at: datetime
+
+
+class EscalateToHumanResult(StrictOutput):
+    status: Literal["escalated"] = "escalated"
+    call_sid: str = Field(min_length=1)
+    caller_number: str | None = Field(default=None, max_length=64)
+    incident_id: str | None = Field(default=None, pattern=INCIDENT_ID_PATTERN)
+    reason: str = Field(min_length=1, max_length=300)
+    summary: str = Field(default="", max_length=1000)
+    handoff_phone_number: str | None = None
+    created_at: datetime
+
+
 # ---------------------------------------------------------------------------
 # ConversationRelay inbound models (Twilio wire names are camelCase aliases)
 # ---------------------------------------------------------------------------
@@ -245,6 +280,7 @@ class RelaySetup(_RelayInboundBase):
     from_number: str | None = Field(default=None, alias="from", max_length=64)
     to_number: str | None = Field(default=None, alias="to", max_length=64)
     direction: str | None = None
+    connection_type: str | None = Field(default=None, alias="connectionType")
     custom_parameters: dict[str, str] = Field(default_factory=dict, alias="customParameters")
 
 
@@ -304,6 +340,7 @@ class RelayEndFrame(BaseModel):
 DashboardEventType = Literal[
     "snapshot",
     "call.updated",
+    "call.reconnected",
     "transcript.chunk",
     "tool.started",
     "tool.completed",
@@ -311,7 +348,17 @@ DashboardEventType = Literal[
     "sms.updated",
     "sms.received",
     "service.updated",
+    "escalation.created",
 ]
+
+
+class CallReconnectedData(StrictOutput):
+    call_id: str = Field(min_length=1)
+    provider_call_sid: str = Field(min_length=1)
+    session_id: str | None = None
+    restored_history_messages: int = Field(default=0, ge=0)
+    pending_rollback: str | None = None
+    reconnected_at: datetime
 
 
 class TranscriptChunkData(StrictOutput):
@@ -375,6 +422,7 @@ class SnapshotData(StrictOutput):
     incidents: list[Incident]
     services: list[ServiceState]
     twilio_mock_mode: bool
+    escalations: list[Escalation] = Field(default_factory=list)
 
 
 class DashboardEvent(StrictOutput):

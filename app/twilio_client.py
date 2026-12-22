@@ -13,7 +13,19 @@ from typing import Any, Protocol, runtime_checkable
 from pydantic import ValidationError
 from twilio.rest import Client
 
-from app.config import GuardrailSettings, Settings
+from app.config import (
+    DEFAULT_EOT_THRESHOLD,
+    DEFAULT_IGNORE_BACKCHANNEL,
+    DEFAULT_INTERRUPT_SENSITIVITY,
+    DEFAULT_SPEECH_HINTS,
+    DEFAULT_SPEECH_MODEL,
+    DEFAULT_SPEECH_TIMEOUT,
+    DEFAULT_TRANSCRIPTION_PROVIDER,
+    DEFAULT_TTS_PROVIDER,
+    DEFAULT_TTS_VOICE,
+    GuardrailSettings,
+    Settings,
+)
 from app.models import (
     WELCOME_GREETING,
     RelayDtmf,
@@ -132,18 +144,72 @@ def make_gateway(settings: Settings, guardrails: GuardrailSettings) -> TwilioGat
     )
 
 
-def build_twiml(public_domain: str) -> str:
-    """Build the ConversationRelay TwiML document for inbound and outbound calls."""
+def voice_ws_url(public_domain: str) -> str:
+    """Exact WebSocket URL configured in TwiML and used for signature checks."""
+
+    return f"wss://{public_domain}/ws/voice"
+
+
+def build_twiml(public_domain: str, settings: Settings | None = None) -> str:
+    """Build the tuned ConversationRelay TwiML document for inbound and outbound calls."""
+
+    transcription_provider = (
+        settings.twilio_transcription_provider
+        if settings is not None
+        else DEFAULT_TRANSCRIPTION_PROVIDER
+    )
+    speech_model = settings.twilio_speech_model if settings is not None else DEFAULT_SPEECH_MODEL
+    eot_threshold = settings.twilio_eot_threshold if settings is not None else DEFAULT_EOT_THRESHOLD
+    speech_timeout = settings.twilio_speech_timeout if settings is not None else DEFAULT_SPEECH_TIMEOUT
+    tts_provider = settings.twilio_tts_provider if settings is not None else DEFAULT_TTS_PROVIDER
+    # ElevenLabs v4/v4_turbo rejects numeric speed multipliers other than 1.0.
+    # Never append a speed suffix to the configured voice.
+    tts_voice = settings.twilio_tts_voice if settings is not None else DEFAULT_TTS_VOICE
+    interrupt_sensitivity = (
+        settings.twilio_interrupt_sensitivity
+        if settings is not None
+        else DEFAULT_INTERRUPT_SENSITIVITY
+    )
+    ignore_backchannel = (
+        settings.twilio_ignore_backchannel
+        if settings is not None
+        else DEFAULT_IGNORE_BACKCHANNEL
+    )
+    speech_hints = settings.twilio_speech_hints if settings is not None else DEFAULT_SPEECH_HINTS
 
     domain = html.escape(public_domain, quote=True)
     greeting = html.escape(WELCOME_GREETING, quote=True)
+    ws_url = html.escape(voice_ws_url(domain), quote=True)
+    attrs: list[tuple[str, str]] = [
+        ("url", ws_url),
+        ("welcomeGreeting", greeting),
+        ("transcriptionProvider", transcription_provider),
+        ("speechModel", speech_model),
+        ("eotThreshold", eot_threshold),
+        ("speechTimeout", speech_timeout),
+        ("ttsProvider", tts_provider),
+        ("voice", tts_voice),
+        ("interruptSensitivity", interrupt_sensitivity),
+        ("ignoreBackchannel", "true" if ignore_backchannel else "false"),
+    ]
+    if speech_hints.strip():
+        attrs.append(("hints", speech_hints))
+    attrs.extend(
+        [
+            ("dtmfDetection", "true"),
+            ("reportInputDuringAgentSpeech", "dtmf"),
+            ("echoPromptFiltering", "true"),
+            ("applicationReconnect", "true"),
+        ]
+    )
+    rendered = " ".join(
+        f'{name}="{html.escape(value, quote=True)}"' for name, value in attrs
+    )
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         "<Response>\n"
         "  <Connect>\n"
-        f'    <ConversationRelay url="wss://{domain}/ws/voice" welcomeGreeting="{greeting}" '
-        'dtmfDetection="true" reportInputDuringAgentSpeech="dtmf" '
-        'echoPromptFiltering="true" applicationReconnect="true" />\n'
+        f"    <ConversationRelay {rendered} />\n"
         "  </Connect>\n"
         "</Response>\n"
     )

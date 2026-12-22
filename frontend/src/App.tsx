@@ -20,6 +20,7 @@ import {
 import type {
   CallRecord,
   DashboardEvent,
+  Escalation,
   HealthResponse,
   Incident,
   ServiceState,
@@ -45,6 +46,7 @@ export default function App() {
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [smsLog, setSmsLog] = useState<SmsLogEntry[]>([]);
   const [services, setServices] = useState<ServiceState[]>([]);
+  const [escalations, setEscalations] = useState<Record<string, Escalation>>({});
   const [phone, setPhone] = useState('');
   const [mockMode, setMockMode] = useState<boolean | null>(null);
 
@@ -55,6 +57,14 @@ export default function App() {
         setIncidents(sortIncidents(event.data.incidents ?? []));
         if (Array.isArray(event.data.services)) {
           setServices(event.data.services);
+        }
+        if (Array.isArray(event.data.escalations)) {
+          const next: Record<string, Escalation> = {};
+          // Snapshot order is newest first, so fill oldest first to keep the latest.
+          for (const escalation of [...event.data.escalations].reverse()) {
+            next[escalation.call_sid] = escalation;
+          }
+          setEscalations(next);
         }
         const snapshotMode = event.data.twilio_mock_mode;
         if (typeof snapshotMode === 'boolean') {
@@ -70,6 +80,12 @@ export default function App() {
         break;
       case 'incident.updated':
         setIncidents((previous) => upsertIncident(previous, event.data));
+        break;
+      case 'escalation.created':
+        setEscalations((previous) => ({
+          ...previous,
+          [event.data.call_sid]: event.data,
+        }));
         break;
       case 'sms.updated':
         setSmsLog((previous) => addSms(previous, event.data));
@@ -180,6 +196,7 @@ export default function App() {
           <TriggerCallPanel
             apiBaseUrl={API_BASE_URL}
             calls={calls}
+            escalations={escalations}
             phone={phone}
             onPhoneChange={setPhone}
             avgTtftMs={avgTtftMs}

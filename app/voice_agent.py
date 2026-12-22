@@ -539,6 +539,7 @@ class VoiceAgent:
             gateway=self.gateway,
             call_id=turn.live.call_id,
             caller_number=turn.live.caller_number,
+            call_sid=turn.live.provider_call_sid,
         )
         tool_rounds = 0
 
@@ -680,7 +681,9 @@ class VoiceAgent:
                 elif service_name and "latency_ms" in result:
                     name = "run_service_diagnostic"
 
-            if name == "run_service_diagnostic":
+            if name == "escalate_to_human":
+                clauses.append("escalated the call to a human engineer")
+            elif name == "run_service_diagnostic":
                 if service_name:
                     clauses.append(f"diagnosed {service_name}")
             elif name == "create_or_update_incident":
@@ -1057,6 +1060,7 @@ TOOL RULES:
 - Use create_or_update_incident to open or update the service's active incident. Use only incident IDs returned by tools or shown under Active incidents.
 - Use rollback_service only for a faulted service. First call it with confirmed=false, then tell the caller to press 1 to confirm or 2 to cancel, or ask for spoken approval. Only call rollback_service with confirmed=true after the caller approves. After a rollback, tell the caller the service is healthy again.
 - Use send_sms_summary only with an existing incident ID and a plain-text message. The caller number for SMS is {caller_number}. Use it when the caller says "text me" or "send me a summary". If it is unknown, ask for an E.164 number. When an incident has a github_issue_url, include that exact link in the SMS message text. Never speak a URL aloud.
+- Use escalate_to_human when the caller asks for a human engineer, expresses frustration or anger, or asks for something outside diagnostics, incidents, rollback, and SMS. Give a short reason, the optional incident_id, and a concise summary. After the handoff, tell the caller a human will follow up. Hand off, never hang up: never end the call yourself.
 - If a tool fails, explain the failure in one short sentence and do not retry the same failing call in a loop.
 - If CALLER MEMORY shows open incidents for a returning caller, greet them as returning and mention their open incident first.
 

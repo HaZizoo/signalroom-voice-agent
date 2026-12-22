@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from dataclasses import dataclass
@@ -13,6 +14,9 @@ from pydantic import BaseModel, ValidationError
 from app.models import (
     CreateOrUpdateIncidentArgs,
     DeployInfo,
+    EscalateToHumanArgs,
+    EscalateToHumanResult,
+    Escalation,
     Incident,
     RollbackServiceArgs,
     RollbackServiceResult,
@@ -35,6 +39,7 @@ TOOL_NAMES: tuple[str, ...] = (
     "rollback_service",
     "create_or_update_incident",
     "send_sms_summary",
+    "escalate_to_human",
 )
 
 _ARG_MODELS: dict[str, type[BaseModel]] = {
@@ -42,6 +47,7 @@ _ARG_MODELS: dict[str, type[BaseModel]] = {
     "rollback_service": RollbackServiceArgs,
     "create_or_update_incident": CreateOrUpdateIncidentArgs,
     "send_sms_summary": SendSmsSummaryArgs,
+    "escalate_to_human": EscalateToHumanArgs,
 }
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
@@ -64,6 +70,11 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
         "Send a plain-text SMS summary for an existing incident. Requires an incident_id "
         "returned by create_or_update_incident or shown in system context."
     ),
+    "escalate_to_human": (
+        "Hand off the call to a human engineer when the caller asks for a person, "
+        "expresses frustration, or hits a policy guardrail. Records a handoff brief, "
+        "notifies the dashboard, and comments on the linked GitHub issue. Never hangs up."
+    ),
 }
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -85,6 +96,7 @@ class ToolRuntime:
     gateway: TwilioGateway
     call_id: str
     caller_number: str | None = None
+    call_sid: str | None = None
 
 
 def _error(code: str, message: str) -> ToolEnvelope:
@@ -385,6 +397,100 @@ async def _send_sms_summary(args: SendSmsSummaryArgs, runtime: ToolRuntime) -> T
     return ToolEnvelope(ok=True, result=result.model_dump(mode="json"))
 
 
+def _github_escalation_comment(
+    escalation: Escalation, handoff_phone_number: str | None = None
+) -> str:
+    phone_line = (
+        f"- **Handoff number:** {handoff_phone_number}\n"
+        if handoff_phone_number
+        else ""
+    )
+    return (
+        "### Human handoff requested\n\n"
+        f"- **Reason:** {escalation.reason}\n"
+        f"- **Caller:** {escalation.caller_number or 'unknown'}\n"
+        f"- **Call SID:** {escalation.call_sid}\n"
+        f"{phone_line}"
+        f"- **Timestamp:** {iso_z(escalation.created_at)}\n\n"
+        "**Handoff summary:**\n\n"
+        f"{escalation.summary}\n"
+    )
+
+
+async def _post_escalation_comment(
+    github: Any,
+    incident_id: str,
+    issue_number: int,
+    body: str,
+) -> None:
+    try:
+        await github.add_comment(issue_number, body)
+    except Exception as exc:
+        logger.warning(
+            "GitHub escalation comment failed for %s (#%s): %s",
+            incident_id,
+            issue_number,
+            exc,
+        )
+
+
+async def _escalate_to_human(args: EscalateToHumanArgs, runtime: ToolRuntime) -> ToolEnvelope:
+    incident: Incident | None = None
+    incident_id = args.incident_id
+    if incident_id is not None:
+        incident = await runtime.state.get_incident(incident_id)
+        if incident is None:
+            return _error("incident_not_found", f"Incident {incident_id} does not exist.")
+    else:
+        incident = await runtime.state.latest_open_incident_for_caller(runtime.caller_number)
+        if incident is not None:
+            incident_id = incident.id
+
+    call_sid = runtime.call_sid
+    if not call_sid:
+        record = await runtime.state.get_call_by_id(runtime.call_id)
+        call_sid = record.provider_call_sid if record is not None else runtime.call_id
+
+    reason = args.reason.strip()
+    summary = args.summary.strip() or reason
+    escalation = await runtime.state.create_escalation(
+        call_sid=call_sid,
+        caller_number=runtime.caller_number,
+        incident_id=incident_id,
+        reason=reason,
+        summary=summary,
+    )
+    await runtime.state.broadcast("escalation.created", escalation)
+
+    handoff_phone_number = getattr(runtime.state, "escalation_phone_number", None)
+    github = getattr(runtime.state, "github", None)
+    if (
+        incident is not None
+        and incident.github_issue_number
+        and github is not None
+        and getattr(github, "configured", False)
+    ):
+        issue_number = incident.github_issue_number
+        comment = _github_escalation_comment(escalation, handoff_phone_number)
+        task = asyncio.create_task(
+            _post_escalation_comment(github, incident.id, issue_number, comment),
+            name=f"escalation-comment-{incident.id}-{issue_number}",
+        )
+        runtime.state.track_task(task)
+
+    result = EscalateToHumanResult(
+        status="escalated",
+        call_sid=escalation.call_sid,
+        caller_number=escalation.caller_number,
+        incident_id=escalation.incident_id,
+        reason=escalation.reason,
+        summary=escalation.summary,
+        handoff_phone_number=handoff_phone_number,
+        created_at=escalation.created_at,
+    )
+    return ToolEnvelope(ok=True, result=result.model_dump(mode="json"))
+
+
 async def dispatch_tool(
     name: str,
     arguments: str | dict[str, Any] | Any,
@@ -415,6 +521,8 @@ async def dispatch_tool(
             return await _create_or_update_incident(validated, runtime)  # type: ignore[arg-type]
         if name == "send_sms_summary":
             return await _send_sms_summary(validated, runtime)  # type: ignore[arg-type]
+        if name == "escalate_to_human":
+            return await _escalate_to_human(validated, runtime)  # type: ignore[arg-type]
     except Exception:
         logger.exception("Unexpected failure in tool %s", name)
         return _error("tool_error", "The tool failed unexpectedly.")

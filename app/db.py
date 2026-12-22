@@ -67,6 +67,15 @@ CREATE TABLE IF NOT EXISTS caller_profiles (
     last_summary TEXT,
     last_incident_id TEXT
 );
+CREATE TABLE IF NOT EXISTS escalations (
+    call_sid TEXT NOT NULL,
+    caller_number TEXT,
+    incident_id TEXT,
+    reason TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_escalations_call_sid ON escalations(call_sid);
 """
 
 
@@ -83,9 +92,9 @@ def _ensure_column(
 
 
 def migrate_schema(connection: sqlite3.Connection) -> None:
-    """Add Week 1 columns and tables to new and existing SQLite databases."""
+    """Add Week 1 and Week 3 columns and tables to new and existing SQLite databases."""
 
-    connection.execute(_CALLER_PROFILES_SCHEMA)
+    connection.executescript(_CALLER_PROFILES_SCHEMA)
     _ensure_column(connection, "incidents", "github_issue_url", "TEXT")
     _ensure_column(connection, "incidents", "github_issue_number", "INTEGER")
     _ensure_column(connection, "incidents", "caller_number", "TEXT")
