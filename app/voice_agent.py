@@ -334,8 +334,6 @@ class ActiveTurn:
     interrupt_utterance: str | None = None
     inflight_tool: asyncio.Task[Any] | None = None
     tool_call_count: int = 0
-    started_at: float = field(default_factory=time.perf_counter)
-    llm_ttft_ms: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -380,7 +378,6 @@ class VoiceAgent:
             turn_id=turn_id or str(uuid.uuid4()),
             live=live,
             relay=relay,
-            started_at=time.perf_counter(),
         )
         turn.base_len = len(live.history)
         live.history.append({"role": "user", "content": prompt})
@@ -548,14 +545,17 @@ class VoiceAgent:
         while True:
             offer_tools = tool_rounds < self.guardrails.max_tool_rounds
             try:
-                content, tool_calls = await self._collect_completion(turn, offer_tools=offer_tools)
-            except Exception as exc:
-                logger.warning(
-                    "LLM completion failed for turn %s: %s",
-                    turn.turn_id,
-                    type(exc).__name__,
+                content, tool_calls, ttft_ms = await self._collect_completion(
+                    turn, offer_tools=offer_tools
                 )
-                if _is_tool_use_failure(exc) and await self._recover_without_tools(turn):
+            except Exception as exc:
+                self._log_llm_failure("completion", turn, exc)
+                if _is_tool_use_failure(exc):
+                    if await self._recover_without_tools(turn):
+                        return
+                    await self._send_fallback(turn, self._fallback_for(exc))
+                    return
+                if await self._speak_tool_result_summary(turn):
                     return
                 await self._send_fallback(turn, self._fallback_for(exc))
                 return
@@ -570,11 +570,11 @@ class VoiceAgent:
                     "Tool calls returned after tool rounds ended for turn %s; speaking summary",
                     turn.turn_id,
                 )
-                if not content.strip():
-                    content = self._tool_result_summary(turn)
 
-            final_spoken = await self._speak_final(turn, content)
+            final_spoken = await self._speak_final(turn, content, llm_ttft_ms=ttft_ms)
             if not final_spoken:
+                if await self._speak_tool_result_summary(turn):
+                    return
                 fallback = (
                     FALLBACK_TOOL_MESSAGE if self._has_failed_tool(turn) else FALLBACK_MESSAGE
                 )
@@ -589,21 +589,46 @@ class VoiceAgent:
             return FALLBACK_TIMEOUT_MESSAGE
         return FALLBACK_MESSAGE
 
+    @staticmethod
+    def _log_llm_failure(stage: str, turn: ActiveTurn, exc: BaseException) -> None:
+        status_code = getattr(exc, "status_code", None)
+        if status_code is None:
+            response = getattr(exc, "response", None)
+            status_code = getattr(response, "status_code", None)
+        logger.warning(
+            "LLM %s failed for turn %s: exception_type=%s http_status=%s error_code=%s error_message=%s",
+            stage,
+            turn.turn_id,
+            type(exc).__name__,
+            status_code if status_code is not None else "none",
+            getattr(exc, "code", None) or "none",
+            str(exc) or repr(exc),
+            exc_info=True,
+        )
+
     async def _recover_without_tools(self, turn: ActiveTurn) -> bool:
-        """Retry a completion with tool_choice="none" after a provider tool-use error."""
+        """Retry a completion without tools after a provider tool-use error."""
 
         content = ""
+        ttft_ms: int | None = None
         try:
-            content, _ = await self._collect_completion(turn, offer_tools=False)
+            content, _, ttft_ms = await self._collect_completion(turn, offer_tools=False)
         except Exception as exc:
-            logger.warning(
-                "Tool-free recovery failed for turn %s: %s",
-                turn.turn_id,
-                type(exc).__name__,
-            )
-        if not content.strip():
-            content = self._tool_result_summary(turn)
-        final_spoken = await self._speak_final(turn, content)
+            self._log_llm_failure("tool_free_retry", turn, exc)
+        if content.strip():
+            final_spoken = await self._speak_final(turn, content, llm_ttft_ms=ttft_ms)
+            if final_spoken:
+                self._commit_turn(turn, assistant_final=final_spoken)
+                return True
+        return await self._speak_tool_result_summary(turn)
+
+    async def _speak_tool_result_summary(self, turn: ActiveTurn) -> bool:
+        """Speak a deterministic summary of completed tools when the LLM cannot reply."""
+
+        summary = self._tool_result_summary(turn)
+        if not summary:
+            return False
+        final_spoken = await self._speak_final(turn, summary, llm_ttft_ms=None)
         if not final_spoken:
             return False
         self._commit_turn(turn, assistant_final=final_spoken)
@@ -611,7 +636,21 @@ class VoiceAgent:
 
     @staticmethod
     def _tool_result_summary(turn: ActiveTurn) -> str:
-        """Build one short spoken sentence from the tool results collected so far."""
+        """Build one short deterministic spoken sentence from completed tool results."""
+
+        tool_names: dict[str, str] = {}
+        for message in turn.working_messages:
+            if message.get("role") != "assistant":
+                continue
+            for call in message.get("tool_calls") or []:
+                if not isinstance(call, dict):
+                    continue
+                call_id = call.get("id")
+                function = call.get("function")
+                if isinstance(call_id, str) and isinstance(function, dict):
+                    name = function.get("name")
+                    if isinstance(name, str):
+                        tool_names[call_id] = name
 
         clauses: list[str] = []
         for message in turn.working_messages:
@@ -626,35 +665,68 @@ class VoiceAgent:
             result = envelope.get("result")
             if not isinstance(result, dict):
                 continue
+
+            call_id = message.get("tool_call_id")
+            name = tool_names.get(call_id) if isinstance(call_id, str) else None
             service_name = result.get("service_name")
-            status = result.get("status")
-            if service_name and status and "latency_ms" in result:
-                clauses.append(f"{service_name} is {status}")
-            elif result.get("service_name") and "rolled_back" in result:
-                clauses.append(f"{result['service_name']} is {status}")
-            elif result.get("id") and result.get("severity"):
-                clauses.append(f"{result['id']} is {result.get('status') or 'open'}")
+            incident_id = result.get("id")
+            if name is None:
+                if result.get("provider_message_sid"):
+                    name = "send_sms_summary"
+                elif "rolled_back" in result:
+                    name = "rollback_service"
+                elif incident_id and result.get("severity"):
+                    name = "create_or_update_incident"
+                elif service_name and "latency_ms" in result:
+                    name = "run_service_diagnostic"
+
+            if name == "run_service_diagnostic":
+                if service_name:
+                    clauses.append(f"diagnosed {service_name}")
+            elif name == "create_or_update_incident":
+                if incident_id and result.get("severity"):
+                    if result.get("status") == "resolved":
+                        clauses.append(f"resolved {incident_id}")
+                    else:
+                        clauses.append(f"updated {incident_id}")
+            elif name == "send_sms_summary":
+                if result.get("provider_message_sid"):
+                    clauses.append("sent the SMS summary")
+            elif name == "rollback_service":
+                if result.get("rolled_back") and service_name:
+                    clauses.append(f"rolled back {service_name}")
+                elif service_name and result.get("status"):
+                    clauses.append(f"confirmed {service_name} is {result['status']}")
+            elif service_name and result.get("status") and "latency_ms" in result:
+                clauses.append(f"{service_name} is {result['status']}")
+            elif incident_id and result.get("severity"):
+                clauses.append(f"{incident_id} is {result.get('status') or 'open'}")
             elif result.get("provider_message_sid"):
-                clauses.append("the S M S summary is sent")
+                clauses.append("the SMS summary is sent")
+
         unique = list(dict.fromkeys(clauses))
         if not unique:
             return ""
         if len(unique) == 1:
             body = unique[0]
+        elif len(unique) == 2:
+            body = f"{unique[0]} and {unique[1]}"
         else:
-            body = ", ".join(unique[:-1]) + " and " + unique[-1]
-        return body[0].upper() + body[1:] + "."
+            body = ", ".join(unique[:-1]) + ", and " + unique[-1]
+        return f"I {body}."
 
     async def _collect_completion(
         self, turn: ActiveTurn, *, offer_tools: bool
-    ) -> tuple[str, list[_ToolCall]]:
+    ) -> tuple[str, list[_ToolCall], int | None]:
         messages = await self._build_llm_messages(turn, tools_disabled=not offer_tools)
-        tools = TOOL_SCHEMAS
-        tool_choice = "auto" if offer_tools else "none"
+        tools = TOOL_SCHEMAS if offer_tools else None
+        tool_choice = "auto" if offer_tools else None
         iterator: AsyncIterator[LLMStreamItem] | None = None
         content_parts: list[str] = []
         pending: dict[int, dict[str, str]] = {}
         first_item = True
+        ttft_ms: int | None = None
+        started = time.perf_counter()
 
         try:
             iterator = self.llm.stream(messages, tools, tool_choice=tool_choice)
@@ -662,11 +734,10 @@ class VoiceAgent:
                 async for item in iterator:
                     if first_item:
                         first_item = False
-                        if turn.llm_ttft_ms is None:
-                            turn.llm_ttft_ms = max(
-                                0,
-                                int(round((time.perf_counter() - turn.started_at) * 1000)),
-                            )
+                        ttft_ms = max(
+                            0,
+                            int(round((time.perf_counter() - started) * 1000)),
+                        )
                     if isinstance(item, LLMTextDelta):
                         if item.content:
                             content_parts.append(item.content)
@@ -698,7 +769,7 @@ class VoiceAgent:
                     arguments=entry["arguments"],
                 )
             )
-        return "".join(content_parts), tool_calls
+        return "".join(content_parts), tool_calls, ttft_ms
 
     async def _execute_tool_round(
         self,
@@ -822,7 +893,14 @@ class VoiceAgent:
 
     # ----- speech emission and history --------------------------------------
 
-    async def _emit_agent_sentence(self, turn: ActiveTurn, sentence: str, *, last: bool) -> None:
+    async def _emit_agent_sentence(
+        self,
+        turn: ActiveTurn,
+        sentence: str,
+        *,
+        last: bool,
+        llm_ttft_ms: int | None = None,
+    ) -> None:
         if turn.interrupted:
             raise asyncio.CancelledError
         await turn.relay.send_text(sentence, last)
@@ -848,11 +926,13 @@ class VoiceAgent:
                 text=sentence,
                 final=last,
                 interrupted=False,
-                llm_ttft_ms=turn.llm_ttft_ms,
+                llm_ttft_ms=llm_ttft_ms,
             ),
         )
 
-    async def _speak_final(self, turn: ActiveTurn, content: str) -> str | None:
+    async def _speak_final(
+        self, turn: ActiveTurn, content: str, *, llm_ttft_ms: int | None = None
+    ) -> str | None:
         sentences = split_spoken_sentences(_collapse_repeated_text(content))
         remaining = self.guardrails.max_spoken_sentences - turn.sentences_spoken
         if not sentences or remaining <= 0:
@@ -874,6 +954,7 @@ class VoiceAgent:
                 turn,
                 sentence,
                 last=(index == len(selected) - 1),
+                llm_ttft_ms=llm_ttft_ms,
             )
         return " ".join(selected)
 

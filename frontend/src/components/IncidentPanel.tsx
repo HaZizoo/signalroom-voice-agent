@@ -67,8 +67,8 @@ export function IncidentPanel({ incidents, smsLog, apiBaseUrl, mockMode }: Incid
   }
 
   return (
-    <div className="flex min-h-0 flex-col gap-4">
-      <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60 shadow-lg shadow-black/20">
+    <div className="flex shrink-0 flex-col gap-4">
+      <section className="flex shrink-0 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60 shadow-lg shadow-black/20">
         <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
           <h2 className="text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
             Incident Board
@@ -78,7 +78,7 @@ export function IncidentPanel({ incidents, smsLog, apiBaseUrl, mockMode }: Incid
           </span>
         </div>
 
-        <div className="max-h-[300px] min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3 lg:max-h-none">
+        <div className="max-h-[300px] min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3 lg:max-h-none lg:flex-none lg:overflow-visible">
           {incidents.length === 0 ? (
             <p className="text-xs text-slate-500">No incidents recorded.</p>
           ) : (
@@ -134,7 +134,7 @@ export function IncidentPanel({ incidents, smsLog, apiBaseUrl, mockMode }: Incid
         </div>
       </section>
 
-      <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60 shadow-lg shadow-black/20">
+      <section className="flex shrink-0 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60 shadow-lg shadow-black/20">
         <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
           <h2 className="text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
             SMS Log
@@ -195,7 +195,7 @@ export function IncidentPanel({ incidents, smsLog, apiBaseUrl, mockMode }: Incid
           </div>
         )}
 
-        <div className="max-h-[280px] min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3 lg:max-h-none">
+        <div className="max-h-[280px] min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3 lg:max-h-none lg:flex-none lg:overflow-visible">
           {smsLog.length === 0 ? (
             <p className="text-xs text-slate-500">No SMS summaries sent yet.</p>
           ) : (
@@ -223,7 +223,7 @@ export function IncidentPanel({ incidents, smsLog, apiBaseUrl, mockMode }: Incid
                       {sms.to_number}
                     </span>
                   </div>
-                  <p className="mt-2 break-words text-xs leading-relaxed text-slate-200">
+                  <p className="mt-2 whitespace-pre-wrap break-words text-xs leading-relaxed text-slate-200 [overflow-wrap:anywhere]">
                     {sms.message}
                   </p>
                   <p className="mt-1.5 break-all font-mono text-[10px] text-slate-500">

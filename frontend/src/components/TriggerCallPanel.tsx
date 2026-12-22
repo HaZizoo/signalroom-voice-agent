@@ -99,8 +99,8 @@ export function TriggerCallPanel({
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col gap-4">
-      <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 shadow-lg shadow-black/20">
+    <div className="flex shrink-0 flex-col gap-4">
+      <section className="shrink-0 rounded-xl border border-slate-800 bg-slate-900/60 p-4 shadow-lg shadow-black/20">
         <div className="mb-3 flex items-center justify-between">
           <h2 className="text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
             Call Me Now
@@ -148,7 +148,7 @@ export function TriggerCallPanel({
         )}
       </section>
 
-      <section className="flex min-h-0 flex-1 flex-col rounded-xl border border-slate-800 bg-slate-900/60 p-4 shadow-lg shadow-black/20">
+      <section className="flex shrink-0 flex-col rounded-xl border border-slate-800 bg-slate-900/60 p-4 shadow-lg shadow-black/20">
         <div className="mb-3 flex items-center justify-between">
           <h2 className="text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
             Active Call

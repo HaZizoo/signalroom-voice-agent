@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import re
 import time
 
 import httpx
 import pytest
+from openai import BadRequestError, RateLimitError
 
 from app.config import GuardrailSettings
 from app.db import GitHubIssuesClient
 from app.models import (
+    ACK_DIAGNOSTIC,
     ACK_MIXED,
     FALLBACK_TOOL_MESSAGE,
     SILENCE_CHECK_IN,
@@ -20,6 +24,7 @@ from app.models import (
 from app.state import AppState
 from app.tools import ToolRuntime, dispatch_tool
 from app.twilio_client import MockTwilioGateway
+from app.voice_agent import LLMToolCallDelta
 from conftest import (
     FakeLLM,
     content_script,
@@ -592,18 +597,20 @@ def test_two_way_sms_status_and_resolve_close_incident_github_and_service(client
 
 
 def test_assistant_ttft_and_tool_duration_are_emitted(client_factory):
+    async def delayed_diagnostic(messages, tools=None):
+        await asyncio.sleep(0.1)
+        raw = json.dumps({"service_name": "auth-gateway", "check_type": "health"})
+        yield LLMToolCallDelta(
+            index=0,
+            id="call_diag",
+            name="run_service_diagnostic",
+            arguments_delta=raw,
+        )
+
     llm = FakeLLM(
         [
             content_script("Payments worker is healthy right now.", delay=0.03),
-            tool_call_script(
-                [
-                    {
-                        "id": "call_diag",
-                        "name": "run_service_diagnostic",
-                        "arguments": {"service_name": "auth-gateway", "check_type": "health"},
-                    }
-                ]
-            ),
+            delayed_diagnostic,
             content_script("Auth gateway is healthy."),
         ]
     )
@@ -656,7 +663,12 @@ def test_assistant_ttft_and_tool_duration_are_emitted(client_factory):
                     and frame["data"].get("role") == "agent"
                 ]
                 assert tool_agents
-                assert all(isinstance(chunk["llm_ttft_ms"], int) for chunk in tool_agents)
+                assert tool_agents[0]["text"] == ACK_DIAGNOSTIC
+                assert tool_agents[0]["llm_ttft_ms"] is None
+                assert isinstance(tool_agents[-1]["llm_ttft_ms"], int)
+                assert tool_agents[-1]["llm_ttft_ms"] >= 0
+                # TTFT is measured fresh for the summary call, not from turn start.
+                assert tool_agents[-1]["llm_ttft_ms"] < 80
 
 
 def test_tool_error_uses_specific_fallback_line(client_factory):
@@ -676,11 +688,166 @@ def test_tool_error_uses_specific_fallback_line(client_factory):
     )
     client, _ = client_factory(llm=llm)
     with client:
+        with client.websocket_connect("/ws/dashboard") as dashboard:
+            assert dashboard.receive_json()["type"] == "snapshot"
+            with client.websocket_connect("/ws/voice") as voice:
+                voice.send_json(setup_frame())
+                assert dashboard.receive_json()["type"] == "call.updated"
+                voice.send_json(prompt_frame("Roll back billing-api."))
+                frames = receive_voice_reply(voice)
+                assert frames == [
+                    {"type": "text", "token": ACK_MIXED, "last": False},
+                    {"type": "text", "token": FALLBACK_TOOL_MESSAGE, "last": True},
+                ]
+                events = recv_json_until(
+                    dashboard,
+                    lambda frame: frame.get("type") == "transcript.chunk"
+                    and frame["data"].get("role") == "agent"
+                    and frame["data"].get("final") is True,
+                    limit=30,
+                )
+
+    agent_events = [
+        frame["data"]
+        for frame in events
+        if frame["type"] == "transcript.chunk" and frame["data"].get("role") == "agent"
+    ]
+    assert [event["text"] for event in agent_events] == [ACK_MIXED, FALLBACK_TOOL_MESSAGE]
+    assert all(event["llm_ttft_ms"] is None for event in agent_events)
+
+
+def test_post_tool_summary_400_then_429_returns_deterministic_summary(client_factory, caplog):
+    async def rejected_summary(messages, tools=None):
+        request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+        response = httpx.Response(400, request=request)
+        raise BadRequestError(
+            "tool_use_failed: blocked tool call",
+            response=response,
+            body={"error": {"code": "tool_use_failed", "message": "blocked tool call"}},
+        )
+        yield  # pragma: no cover
+
+    async def rate_limited_retry(messages, tools=None):
+        request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+        response = httpx.Response(429, request=request)
+        raise RateLimitError(
+            "Rate limit reached for model test-model",
+            response=response,
+            body={"error": {"message": "Rate limit reached for model test-model"}},
+        )
+        yield  # pragma: no cover
+
+    number = "+15550100081"
+    llm = FakeLLM(
+        [
+            tool_call_script(
+                [
+                    {
+                        "id": "call_diag",
+                        "name": "run_service_diagnostic",
+                        "arguments": {"service_name": "payments-worker", "check_type": "all"},
+                    }
+                ]
+            ),
+            tool_call_script(
+                [
+                    {
+                        "id": "call_inc",
+                        "name": "create_or_update_incident",
+                        "arguments": _incident_call_args("payments-worker"),
+                    }
+                ]
+            ),
+            tool_call_script(
+                [
+                    {
+                        "id": "call_sms",
+                        "name": "send_sms_summary",
+                        "arguments": {
+                            "to_number": number,
+                            "incident_id": "INC-001",
+                            "message": "INC-001 payments-worker outage.",
+                        },
+                    }
+                ]
+            ),
+            rejected_summary,
+            rate_limited_retry,
+        ]
+    )
+    client, _ = client_factory(llm=llm)
+    with caplog.at_level(logging.WARNING, logger="app.voice_agent"):
+        with client:
+            with client.websocket_connect("/ws/voice") as voice:
+                voice.send_json(setup_frame(from_number=number))
+                voice.send_json(
+                    prompt_frame(
+                        "Diagnose payments-worker, open an incident, and text me the summary."
+                    )
+                )
+                frames = receive_voice_reply(voice)
+
+    assert frames == [
+        {"type": "text", "token": ACK_DIAGNOSTIC, "last": False},
+        {
+            "type": "text",
+            "token": "I diagnosed payments worker, updated incident one, and sent the S M S summary.",
+            "last": True,
+        },
+    ]
+    assert len(llm.calls) == 5
+    assert llm.calls[3]["tool_choice"] == "auto"
+    assert llm.calls[3]["tools"] is not None
+    assert llm.calls[4]["tool_choice"] is None
+    assert llm.calls[4]["tools"] is None
+    assert any(
+        message["role"] == "system" and "Tool calls are disabled" in message["content"]
+        for message in llm.calls[4]["messages"]
+    )
+    assert "BadRequestError" in caplog.text
+    assert "http_status=400" in caplog.text
+    assert "tool_use_failed" in caplog.text
+    assert "RateLimitError" in caplog.text
+    assert "http_status=429" in caplog.text
+    assert "Rate limit reached" in caplog.text
+
+
+def test_tool_free_post_tool_summary_429_returns_deterministic_summary(client_factory):
+    async def rate_limited(messages, tools=None):
+        request = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+        response = httpx.Response(429, request=request)
+        raise RateLimitError(
+            "Rate limit reached for model test-model",
+            response=response,
+            body={"error": {"message": "Rate limit reached for model test-model"}},
+        )
+        yield  # pragma: no cover
+
+    llm = FakeLLM(
+        [
+            tool_call_script(
+                [
+                    {
+                        "id": "call_diag",
+                        "name": "run_service_diagnostic",
+                        "arguments": {"service_name": "auth-gateway", "check_type": "health"},
+                    }
+                ]
+            ),
+            rate_limited,
+        ]
+    )
+    client, _ = client_factory(llm=llm, guardrails=make_guardrails(max_tool_rounds=1))
+    with client:
         with client.websocket_connect("/ws/voice") as voice:
             voice.send_json(setup_frame())
-            voice.send_json(prompt_frame("Roll back billing-api."))
+            voice.send_json(prompt_frame("Check auth-gateway."))
             frames = receive_voice_reply(voice)
-            assert frames == [
-                {"type": "text", "token": ACK_MIXED, "last": False},
-                {"type": "text", "token": FALLBACK_TOOL_MESSAGE, "last": True},
-            ]
+
+    assert frames == [
+        {"type": "text", "token": ACK_DIAGNOSTIC, "last": False},
+        {"type": "text", "token": "I diagnosed auth gateway.", "last": True},
+    ]
+    assert len(llm.calls) == 2
+    assert llm.calls[1]["tools"] is None
+    assert llm.calls[1]["tool_choice"] is None

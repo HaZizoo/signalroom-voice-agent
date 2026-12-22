@@ -63,7 +63,7 @@ def test_llm_timeout_sends_fallback_and_keeps_call_open(client_factory):
     assert second_messages[3] == {"role": "user", "content": "Say that again."}
 
 
-def test_llm_timeout_after_tool_ack_sends_fallback_as_second_sentence(client_factory):
+def test_llm_timeout_after_tool_ack_speaks_deterministic_summary(client_factory):
     llm = FakeLLM(
         [
             tool_call_script(
@@ -90,7 +90,7 @@ def test_llm_timeout_after_tool_ack_sends_fallback_as_second_sentence(client_fac
             frames = receive_voice_reply(voice)
             assert frames == [
                 {"type": "text", "token": ACK_DIAGNOSTIC, "last": False},
-                {"type": "text", "token": FALLBACK_TIMEOUT_MESSAGE, "last": True},
+                {"type": "text", "token": "I diagnosed payments worker.", "last": True},
             ]
 
             calls = client.get("/api/calls").json()["calls"]

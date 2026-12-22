@@ -113,13 +113,14 @@ def test_voice_tool_call_ack_streams_response_and_broadcasts_events(client_facto
                 assert result["recent_deploy"]["status"] == "succeeded"
                 assert isinstance(completed_event["data"]["duration_ms"], int)
                 assert completed_event["data"]["duration_ms"] >= 0
-                assert isinstance(ack_event["data"]["llm_ttft_ms"], int)
-                assert ack_event["data"]["llm_ttft_ms"] >= 0
+                assert ack_event["data"]["llm_ttft_ms"] is None
 
                 assert final_event["type"] == "transcript.chunk"
                 assert final_event["data"]["role"] == "agent"
                 assert final_event["data"]["text"] == "Auth A P I is degraded after a recent deploy."
                 assert final_event["data"]["final"] is True
+                assert isinstance(final_event["data"]["llm_ttft_ms"], int)
+                assert final_event["data"]["llm_ttft_ms"] >= 0
 
                 status = client.get("/api/calls").json()["calls"][0]["status"]
                 assert status == "in_progress"
@@ -576,8 +577,8 @@ def test_voice_tool_use_failure_recovers_without_tools(client_factory):
 
     assert len(llm.calls) == 2
     assert llm.calls[0]["tool_choice"] == "auto"
-    assert llm.calls[1]["tool_choice"] == "none"
-    assert llm.calls[1]["tools"] is not None
+    assert llm.calls[1]["tool_choice"] is None
+    assert llm.calls[1]["tools"] is None
     assert any(
         message["role"] == "system" and "Tool calls are disabled" in message["content"]
         for message in llm.calls[1]["messages"]
@@ -622,14 +623,14 @@ def test_voice_max_tool_rounds_exhausted_speaks_tool_result_summary(client_facto
             frames = receive_voice_reply(voice)
             assert frames == [
                 {"type": "text", "token": ACK_DIAGNOSTIC, "last": False},
-                {"type": "text", "token": "payments worker is healthy.", "last": True},
+                {"type": "text", "token": "I diagnosed payments worker.", "last": True},
             ]
 
         assert client.get("/api/incidents").json() == {"incidents": []}
 
     assert len(llm.calls) == 2
-    assert llm.calls[1]["tool_choice"] == "none"
-    assert llm.calls[1]["tools"] is not None
+    assert llm.calls[1]["tool_choice"] is None
+    assert llm.calls[1]["tools"] is None
 
 
 def test_voice_invalid_first_frame_closes_with_1008_and_creates_no_call(client_factory):
