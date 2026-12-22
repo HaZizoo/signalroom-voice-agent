@@ -10,7 +10,26 @@ export type IncidentStatus =
 export type CallDirection = 'inbound' | 'outbound';
 export type CallMode = 'twilio' | 'mock';
 export type CallStatus = 'queued' | 'in_progress' | 'completed' | 'failed';
-export type EndReason = 'hangup' | 'max_duration' | 'mock_complete' | 'ws_error';
+export type EndReason =
+  | 'hangup'
+  | 'max_duration'
+  | 'silence_timeout'
+  | 'mock_complete'
+  | 'ws_error';
+
+export type DiagnosticStatus = 'healthy' | 'degraded' | 'outage' | 'unknown';
+export type FaultType = 'outage' | 'degraded';
+
+export interface ServiceState {
+  service_name: string;
+  status: DiagnosticStatus;
+  latency_ms: number;
+  error_rate: number;
+  version: string;
+  healthy_version: string;
+  fault_type: FaultType | null;
+  updated_at: string;
+}
 
 export interface Incident {
   id: string;
@@ -59,6 +78,7 @@ export interface TranscriptChunk {
   text: string;
   final: boolean;
   interrupted: boolean;
+  llm_ttft_ms?: number | null;
 }
 
 export interface ToolStarted {
@@ -77,6 +97,7 @@ export interface ToolCompleted {
   ok: boolean;
   result: Record<string, unknown> | null;
   error: ToolError | null;
+  duration_ms?: number;
 }
 
 export interface SmsUpdated {
@@ -89,9 +110,19 @@ export interface SmsUpdated {
   status: 'accepted' | 'mock_sent';
 }
 
+export interface SmsReceived {
+  from_number: string;
+  body: string;
+  command: string;
+  incident_id: string | null;
+  reply: string;
+  received_at: string;
+}
+
 export interface SnapshotData {
   calls: CallRecord[];
   incidents: Incident[];
+  services?: ServiceState[];
   twilio_mock_mode?: boolean;
 }
 
@@ -102,7 +133,9 @@ export type DashboardEvent =
   | { type: 'tool.started'; data: ToolStarted }
   | { type: 'tool.completed'; data: ToolCompleted }
   | { type: 'incident.updated'; data: Incident }
-  | { type: 'sms.updated'; data: SmsUpdated };
+  | { type: 'sms.updated'; data: SmsUpdated }
+  | { type: 'sms.received'; data: SmsReceived }
+  | { type: 'service.updated'; data: ServiceState };
 
 export interface TranscriptMessageEntry {
   kind: 'message';
@@ -113,6 +146,7 @@ export interface TranscriptMessageEntry {
   text: string;
   final: boolean;
   interrupted: boolean;
+  llmTtftMs?: number | null;
 }
 
 export interface ToolEntry {
@@ -126,6 +160,7 @@ export interface ToolEntry {
   status: 'running' | 'success' | 'error';
   result: Record<string, unknown> | null;
   error: ToolError | null;
+  durationMs?: number | null;
 }
 
 export type TranscriptEntry = TranscriptMessageEntry | ToolEntry;

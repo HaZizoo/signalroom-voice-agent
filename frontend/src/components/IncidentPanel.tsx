@@ -1,3 +1,5 @@
+import { useState } from 'react';
+import type { FormEvent } from 'react';
 import type { Incident } from '../types';
 import type { SmsLogEntry } from '../lib/dashboardState';
 import {
@@ -10,9 +12,60 @@ import {
 interface IncidentPanelProps {
   incidents: Incident[];
   smsLog: SmsLogEntry[];
+  apiBaseUrl: string;
+  mockMode: boolean;
 }
 
-export function IncidentPanel({ incidents, smsLog }: IncidentPanelProps) {
+function decodeXmlText(value: string): string {
+  return value
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .trim();
+}
+
+export function IncidentPanel({ incidents, smsLog, apiBaseUrl, mockMode }: IncidentPanelProps) {
+  const [replyBody, setReplyBody] = useState('');
+  const [sendingReply, setSendingReply] = useState(false);
+  const [replyError, setReplyError] = useState<string | null>(null);
+  const [replyNotice, setReplyNotice] = useState<string | null>(null);
+  const fromNumber = smsLog[0]?.sms.to_number ?? '+15550100001';
+
+  async function sendReply(body: string) {
+    const text = body.trim();
+    if (!text || sendingReply) return;
+    setReplyError(null);
+    setReplyNotice(null);
+    setSendingReply(true);
+    try {
+      const response = await fetch(`${apiBaseUrl}/sms/inbound`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ From: fromNumber, Body: text }),
+      });
+      const raw = await response.text();
+      if (!response.ok) {
+        setReplyError(`Request failed with status ${response.status}.`);
+        return;
+      }
+      const match = raw.match(/<Message>([\s\S]*?)<\/Message>/i);
+      setReplyNotice(
+        match ? decodeXmlText(match[1]) : `Reply sent from ${fromNumber}.`,
+      );
+      setReplyBody('');
+    } catch {
+      setReplyError(`Cannot reach the backend at ${apiBaseUrl}.`);
+    } finally {
+      setSendingReply(false);
+    }
+  }
+
+  function handleReplySubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void sendReply(replyBody);
+  }
+
   return (
     <div className="flex min-h-0 flex-col gap-4">
       <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60 shadow-lg shadow-black/20">
@@ -90,6 +143,57 @@ export function IncidentPanel({ incidents, smsLog }: IncidentPanelProps) {
             {smsLog.length} sent
           </span>
         </div>
+
+        {mockMode && (
+          <div className="border-b border-slate-800 px-4 py-3">
+            <p className="mb-1.5 text-[10px] uppercase tracking-wide text-slate-500">
+              Simulate SMS Reply from {fromNumber}
+            </p>
+            <form onSubmit={handleReplySubmit} className="flex gap-1.5">
+              <input
+                type="text"
+                aria-label="Simulate SMS reply"
+                placeholder="RESOLVE or STATUS"
+                value={replyBody}
+                onChange={(event) => setReplyBody(event.target.value)}
+                className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+              />
+              <button
+                type="submit"
+                disabled={sendingReply || !replyBody.trim()}
+                className="rounded-lg bg-cyan-500 px-2.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400"
+              >
+                {sendingReply ? '…' : 'Send'}
+              </button>
+            </form>
+            <div className="mt-1.5 flex gap-1.5">
+              <button
+                type="button"
+                onClick={() => void sendReply('RESOLVE')}
+                disabled={sendingReply}
+                className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 font-mono text-[10px] text-emerald-200 transition hover:bg-emerald-500/20 disabled:opacity-50"
+              >
+                RESOLVE
+              </button>
+              <button
+                type="button"
+                onClick={() => void sendReply('STATUS')}
+                disabled={sendingReply}
+                className="rounded-md border border-sky-500/40 bg-sky-500/10 px-2 py-1 font-mono text-[10px] text-sky-200 transition hover:bg-sky-500/20 disabled:opacity-50"
+              >
+                STATUS
+              </button>
+            </div>
+            {replyError && (
+              <p role="alert" className="mt-2 text-xs text-rose-300">
+                {replyError}
+              </p>
+            )}
+            {replyNotice && !replyError && (
+              <p className="mt-2 break-words text-xs text-emerald-200">{replyNotice}</p>
+            )}
+          </div>
+        )}
 
         <div className="max-h-[280px] min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3 lg:max-h-none">
           {smsLog.length === 0 ? (

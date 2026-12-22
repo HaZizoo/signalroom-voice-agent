@@ -25,6 +25,8 @@ class GuardrailSettings(BaseModel):
     max_tool_rounds: int = Field(default=5, ge=0, le=10)
     max_tool_calls_per_turn: int = Field(default=6, ge=0, le=50)
     max_spoken_sentences: int = Field(default=2, ge=1, le=10)
+    silence_prompt_seconds: float = Field(default=12.0, gt=0)
+    silence_hangup_seconds: float = Field(default=25.0, gt=0)
 
 
 class Settings(BaseSettings):

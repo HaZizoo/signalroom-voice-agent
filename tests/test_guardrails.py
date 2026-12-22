@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from app.models import ACK_DIAGNOSTIC, FALLBACK_MESSAGE, MAX_DURATION_MESSAGE
+from app.models import (
+    ACK_DIAGNOSTIC,
+    FALLBACK_TIMEOUT_MESSAGE,
+    MAX_DURATION_MESSAGE,
+)
 from conftest import (
     FailingGateway,
     FakeLLM,
@@ -33,7 +37,11 @@ def test_llm_timeout_sends_fallback_and_keeps_call_open(client_factory):
             voice.send_json(setup_frame())
             voice.send_json(prompt_frame("Check everything."))
             timeout_frame = voice.receive_json()
-            assert timeout_frame == {"type": "text", "token": FALLBACK_MESSAGE, "last": True}
+            assert timeout_frame == {
+                "type": "text",
+                "token": FALLBACK_TIMEOUT_MESSAGE,
+                "last": True,
+            }
 
             # The same socket and call still work for the next prompt.
             voice.send_json(prompt_frame("Say that again."))
@@ -48,7 +56,10 @@ def test_llm_timeout_sends_fallback_and_keeps_call_open(client_factory):
     assert len(llm.calls) == 2
     second_messages = llm.calls[1]["messages"]
     assert second_messages[1] == {"role": "user", "content": "Check everything."}
-    assert second_messages[2] == {"role": "assistant", "content": FALLBACK_MESSAGE}
+    assert second_messages[2] == {
+        "role": "assistant",
+        "content": FALLBACK_TIMEOUT_MESSAGE,
+    }
     assert second_messages[3] == {"role": "user", "content": "Say that again."}
 
 
@@ -79,7 +90,7 @@ def test_llm_timeout_after_tool_ack_sends_fallback_as_second_sentence(client_fac
             frames = receive_voice_reply(voice)
             assert frames == [
                 {"type": "text", "token": ACK_DIAGNOSTIC, "last": False},
-                {"type": "text", "token": FALLBACK_MESSAGE, "last": True},
+                {"type": "text", "token": FALLBACK_TIMEOUT_MESSAGE, "last": True},
             ]
 
             calls = client.get("/api/calls").json()["calls"]

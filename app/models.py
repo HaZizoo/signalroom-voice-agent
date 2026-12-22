@@ -20,10 +20,11 @@ IncidentStatus = Literal["open", "investigating", "identified", "monitoring", "r
 CallDirection = Literal["inbound", "outbound"]
 CallMode = Literal["twilio", "mock"]
 CallStatus = Literal["queued", "in_progress", "completed", "failed"]
-EndReason = Literal["hangup", "max_duration", "mock_complete", "ws_error"]
+EndReason = Literal["hangup", "max_duration", "silence_timeout", "mock_complete", "ws_error"]
 CheckType = Literal["health", "latency", "errors", "deploy", "all"]
 DiagnosticStatus = Literal["healthy", "degraded", "outage", "unknown"]
 DeployStatus = Literal["succeeded", "failed", "in_progress"]
+FaultType = Literal["outage", "degraded"]
 
 # Exact spoken constants from SPEC section 7.1.
 WELCOME_GREETING = "SignalRoom here. Tell me what is happening."
@@ -32,7 +33,13 @@ ACK_INCIDENT = "Updating the incident now."
 ACK_SMS = "Sending that message now."
 ACK_MIXED = "Working on that now."
 FALLBACK_MESSAGE = "Sorry, I cannot reach the assistant right now, so please try again."
+FALLBACK_TIMEOUT_MESSAGE = "Sorry, the assistant is taking too long to answer, so please try again."
+FALLBACK_TOOL_MESSAGE = "Sorry, a tool failed while I was checking, so please try again."
 MAX_DURATION_MESSAGE = "The four minute call limit is reached, so goodbye."
+SILENCE_CHECK_IN = (
+    "Are you still there? Let me know if you want to approve the rollback or check another service."
+)
+SILENCE_HANGUP_MESSAGE = "I did not hear from you, so I am ending this call now. Goodbye."
 
 
 class StrictInput(BaseModel):
@@ -65,6 +72,21 @@ class Incident(StrictOutput):
     github_issue_number: int | None = Field(default=None, ge=1)
 
 
+class ServiceState(StrictOutput):
+    service_name: str = Field(pattern=SERVICE_NAME_PATTERN)
+    status: DiagnosticStatus
+    latency_ms: int = Field(ge=0)
+    error_rate: float = Field(ge=0.0, le=1.0)
+    version: str = Field(min_length=1)
+    healthy_version: str = Field(min_length=1)
+    fault_type: FaultType | None = None
+    updated_at: datetime
+
+
+class ServiceListResponse(StrictOutput):
+    services: list[ServiceState]
+
+
 class CallRecord(StrictOutput):
     id: str = Field(min_length=1)
     provider_call_sid: str = Field(min_length=1)
@@ -83,6 +105,17 @@ class CallRecord(StrictOutput):
 
 class OutboundCallRequest(StrictInput):
     to_number: str = Field(pattern=E164_PATTERN)
+
+
+class ChaosTriggerRequest(StrictInput):
+    service_name: str = Field(pattern=SERVICE_NAME_PATTERN)
+    to_number: str = Field(pattern=E164_PATTERN)
+    fault_type: FaultType = "outage"
+
+
+class ChaosTriggerResponse(StrictOutput):
+    service: ServiceState
+    call: CallRecord
 
 
 class HealthResponse(StrictOutput):
@@ -162,6 +195,24 @@ class CreateOrUpdateIncidentArgs(StrictInput):
     service_name: str = Field(pattern=SERVICE_NAME_PATTERN)
     summary: str = Field(min_length=5, max_length=1000)
     status: IncidentStatus
+
+
+class RollbackServiceArgs(StrictInput):
+    service_name: str = Field(pattern=SERVICE_NAME_PATTERN)
+    confirmed: bool = False
+
+
+class RollbackServiceResult(StrictOutput):
+    service_name: str = Field(pattern=SERVICE_NAME_PATTERN)
+    status: DiagnosticStatus
+    version: str = Field(min_length=1)
+    previous_status: DiagnosticStatus | None = None
+    previous_version: str | None = None
+    confirmation_required: bool = False
+    rolled_back: bool = False
+    incident_id: str | None = None
+    github_issue_url: str | None = None
+    checked_at: datetime
 
 
 class SendSmsSummaryArgs(StrictInput):
@@ -258,6 +309,8 @@ DashboardEventType = Literal[
     "tool.completed",
     "incident.updated",
     "sms.updated",
+    "sms.received",
+    "service.updated",
 ]
 
 
@@ -268,6 +321,7 @@ class TranscriptChunkData(StrictOutput):
     text: str
     final: bool
     interrupted: bool = False
+    llm_ttft_ms: int | None = Field(default=None, ge=0)
 
 
 class ToolStartedData(StrictOutput):
@@ -286,6 +340,7 @@ class ToolCompletedData(StrictOutput):
     ok: bool
     result: dict[str, Any] | None = None
     error: ToolError | None = None
+    duration_ms: int = Field(ge=0)
 
     @model_validator(mode="after")
     def _check_exactly_one(self) -> "ToolCompletedData":
@@ -306,9 +361,19 @@ class SmsUpdatedData(StrictOutput):
     status: Literal["accepted", "mock_sent"]
 
 
+class SmsReceivedData(StrictOutput):
+    from_number: str
+    body: str
+    command: str
+    incident_id: str | None = None
+    reply: str
+    received_at: datetime
+
+
 class SnapshotData(StrictOutput):
     calls: list[CallRecord]
     incidents: list[Incident]
+    services: list[ServiceState]
     twilio_mock_mode: bool
 
 

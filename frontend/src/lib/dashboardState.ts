@@ -101,6 +101,7 @@ export function applyTranscript(entries: TranscriptEntry[], chunk: TranscriptChu
       text: last.role === 'agent' ? `${last.text} ${text}`.trim() : text,
       final: chunk.final,
       interrupted: false,
+      llmTtftMs: chunk.llm_ttft_ms ?? last.llmTtftMs ?? null,
     };
     return [...entries.slice(0, -1), merged].slice(-MAX_TRANSCRIPT_ENTRIES);
   }
@@ -115,6 +116,7 @@ export function applyTranscript(entries: TranscriptEntry[], chunk: TranscriptChu
     text,
     final: chunk.final,
     interrupted,
+    llmTtftMs: chunk.llm_ttft_ms ?? null,
   };
   return [...base, entry].slice(-MAX_TRANSCRIPT_ENTRIES);
 }
@@ -154,6 +156,7 @@ export function applyToolCompleted(
       status: completed.ok ? ('success' as const) : ('error' as const),
       result: completed.result,
       error: completed.error,
+      durationMs: completed.duration_ms ?? null,
     };
   });
 
@@ -172,6 +175,7 @@ export function applyToolCompleted(
     status: completed.ok ? 'success' : 'error',
     result: completed.result,
     error: completed.error,
+    durationMs: completed.duration_ms ?? null,
   };
   return [...updated, fallback].slice(-MAX_TRANSCRIPT_ENTRIES);
 }

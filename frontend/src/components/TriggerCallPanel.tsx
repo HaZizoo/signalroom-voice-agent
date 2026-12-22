@@ -11,10 +11,18 @@ import {
 interface TriggerCallPanelProps {
   apiBaseUrl: string;
   calls: CallRecord[];
+  phone: string;
+  onPhoneChange: (value: string) => void;
+  avgTtftMs: number | null;
 }
 
-export function TriggerCallPanel({ apiBaseUrl, calls }: TriggerCallPanelProps) {
-  const [phone, setPhone] = useState('');
+export function TriggerCallPanel({
+  apiBaseUrl,
+  calls,
+  phone,
+  onPhoneChange,
+  avgTtftMs,
+}: TriggerCallPanelProps) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -91,7 +99,7 @@ export function TriggerCallPanel({ apiBaseUrl, calls }: TriggerCallPanelProps) {
   }
 
   return (
-    <div className="flex min-h-0 flex-col gap-4">
+    <div className="flex min-h-0 flex-1 flex-col gap-4">
       <section className="rounded-xl border border-slate-800 bg-slate-900/60 p-4 shadow-lg shadow-black/20">
         <div className="mb-3 flex items-center justify-between">
           <h2 className="text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
@@ -113,7 +121,7 @@ export function TriggerCallPanel({ apiBaseUrl, calls }: TriggerCallPanelProps) {
             autoComplete="tel"
             placeholder="+15550100001"
             value={phone}
-            onChange={(event) => setPhone(event.target.value)}
+            onChange={(event) => onPhoneChange(event.target.value)}
             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 placeholder:text-slate-600 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
           />
           <button
@@ -146,6 +154,11 @@ export function TriggerCallPanel({ apiBaseUrl, calls }: TriggerCallPanelProps) {
             Active Call
           </h2>
           <div className="flex flex-wrap items-center justify-end gap-1.5">
+            {avgTtftMs !== null && (
+              <span className="rounded-full border border-sky-400/40 bg-sky-400/10 px-2 py-0.5 font-mono text-[10px] text-sky-200">
+                AVG TTFT {avgTtftMs} ms
+              </span>
+            )}
             {activeCall?.returning_caller && (
               <span className="rounded-full border border-violet-400/40 bg-violet-400/10 px-2 py-0.5 font-mono text-[10px] uppercase text-violet-200">
                 Returning caller

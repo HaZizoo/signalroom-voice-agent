@@ -14,6 +14,8 @@ from app.models import (
     CreateOrUpdateIncidentArgs,
     DeployInfo,
     Incident,
+    RollbackServiceArgs,
+    RollbackServiceResult,
     RunServiceDiagnosticArgs,
     RunServiceDiagnosticResult,
     SendSmsSummaryArgs,
@@ -22,84 +24,37 @@ from app.models import (
     ToolEnvelope,
     ToolError,
 )
-from app.state import AppState, iso_z, utcnow
+from app.state import SERVICE_SEEDS, AppState, iso_z, utcnow
 from app.twilio_client import TwilioGateway, TwilioGatewayError
 
 logger = logging.getLogger(__name__)
 
-
-@dataclass(frozen=True)
-class _ServiceFixture:
-    status: str
-    latency_ms: int
-    error_rate: float
-    version: str
-    deploy_age_minutes: int
-    deployed_by: str
-    commit: str
-    deploy_status: str = "succeeded"
-
-
-# Deterministic demo telemetry. The first five match SPEC.md; the next four are
-# live-demo services with the same realistic shape.
-_SERVICE_FIXTURES: dict[str, _ServiceFixture] = {
-    "checkout-api": _ServiceFixture(
-        status="degraded", latency_ms=842, error_rate=0.064, version="v2.18.0",
-        deploy_age_minutes=14, deployed_by="priya.nair", commit="9f3c2a1",
-    ),
-    "payments-api": _ServiceFixture(
-        status="healthy", latency_ms=128, error_rate=0.002, version="v4.7.3",
-        deploy_age_minutes=2880, deployed_by="liam.chen", commit="c81d4e2",
-    ),
-    "auth-service": _ServiceFixture(
-        status="healthy", latency_ms=73, error_rate=0.001, version="v6.1.2",
-        deploy_age_minutes=720, deployed_by="ana.silva", commit="4be7f10",
-    ),
-    "notifications-worker": _ServiceFixture(
-        status="degraded", latency_ms=410, error_rate=0.031, version="v1.12.1",
-        deploy_age_minutes=36, deployed_by="omar.haddad", commit="d2a55c9",
-    ),
-    "search-api": _ServiceFixture(
-        status="healthy", latency_ms=96, error_rate=0.003, version="v3.4.0",
-        deploy_age_minutes=7200, deployed_by="mei.tanaka", commit="7af091c",
-    ),
-    "auth-api": _ServiceFixture(
-        status="degraded", latency_ms=615, error_rate=0.047, version="v3.8.1",
-        deploy_age_minutes=22, deployed_by="maya.khan", commit="6c1e9a4",
-    ),
-    "payments-worker": _ServiceFixture(
-        status="outage", latency_ms=3120, error_rate=0.812, version="v5.2.0",
-        deploy_age_minutes=9, deployed_by="diego.rossi", commit="b7f4d20",
-        deploy_status="failed",
-    ),
-    "postgres-primary": _ServiceFixture(
-        status="degraded", latency_ms=18, error_rate=0.021, version="16.3",
-        deploy_age_minutes=43200, deployed_by="platform.team", commit="pg16.3",
-    ),
-    "cdn-edge": _ServiceFixture(
-        status="healthy", latency_ms=41, error_rate=0.004, version="edge-2026.12.3",
-        deploy_age_minutes=180, deployed_by="nora.ibrahim", commit="a1b2c3d",
-    ),
-}
-
-KNOWN_SERVICE_NAMES: tuple[str, ...] = tuple(_SERVICE_FIXTURES)
+KNOWN_SERVICE_NAMES: tuple[str, ...] = tuple(SERVICE_SEEDS)
 TOOL_NAMES: tuple[str, ...] = (
     "run_service_diagnostic",
+    "rollback_service",
     "create_or_update_incident",
     "send_sms_summary",
 )
 
 _ARG_MODELS: dict[str, type[BaseModel]] = {
     "run_service_diagnostic": RunServiceDiagnosticArgs,
+    "rollback_service": RollbackServiceArgs,
     "create_or_update_incident": CreateOrUpdateIncidentArgs,
     "send_sms_summary": SendSmsSummaryArgs,
 }
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
     "run_service_diagnostic": (
-        "Get simulated health telemetry for one service: status, latency, error rate, "
-        "and recent deploy information. Use check_type to say what the caller asked about; "
-        "the result always includes all fields."
+        "Get live health telemetry for one service from the fault registry: status, latency, "
+        "error rate, and recent deploy information. Use check_type to say what the caller asked "
+        "about; the result always includes all fields."
+    ),
+    "rollback_service": (
+        "Roll back a faulted service to its previous healthy version. Requires confirmation: "
+        "call first with confirmed=false, ask the caller to press 1 or say yes, then call again "
+        "with confirmed=true after approval. This restores the service, resolves the open "
+        "incident, and posts a GitHub update."
     ),
     "create_or_update_incident": (
         "Create a new active incident for a service, or update the service's existing "
@@ -163,8 +118,8 @@ async def _run_service_diagnostic(
     args: RunServiceDiagnosticArgs, runtime: ToolRuntime
 ) -> ToolEnvelope:
     checked_at = utcnow()
-    fixture = _SERVICE_FIXTURES.get(args.service_name)
-    if fixture is None:
+    service = await runtime.state.get_service(args.service_name)
+    if service is None:
         result = RunServiceDiagnosticResult(
             service_name=args.service_name,
             check_type=args.check_type,
@@ -175,18 +130,20 @@ async def _run_service_diagnostic(
             checked_at=checked_at,
         )
     else:
+        seed = SERVICE_SEEDS[args.service_name]
+        faulted = service.status in {"outage", "degraded"}
         result = RunServiceDiagnosticResult(
             service_name=args.service_name,
             check_type=args.check_type,
-            status=fixture.status,  # type: ignore[arg-type]
-            latency_ms=fixture.latency_ms,
-            error_rate=fixture.error_rate,
+            status=service.status,
+            latency_ms=service.latency_ms,
+            error_rate=service.error_rate,
             recent_deploy=DeployInfo(
-                version=fixture.version,
-                deployed_at=checked_at - timedelta(minutes=fixture.deploy_age_minutes),
-                deployed_by=fixture.deployed_by,
-                commit=fixture.commit,
-                status=fixture.deploy_status,  # type: ignore[arg-type]
+                version=service.version,
+                deployed_at=checked_at - timedelta(minutes=seed.deploy_age_minutes),
+                deployed_by=seed.deployed_by,
+                commit=seed.commit,
+                status="failed" if faulted else "succeeded",
             ),
             checked_at=checked_at,
         )
@@ -304,6 +261,86 @@ async def _create_or_update_incident(
     return ToolEnvelope(ok=True, result=incident.model_dump(mode="json"))
 
 
+async def _rollback_service(args: RollbackServiceArgs, runtime: ToolRuntime) -> ToolEnvelope:
+    service = await runtime.state.get_service(args.service_name)
+    if service is None:
+        return _error(
+            "service_not_found",
+            f"Service {args.service_name} is not in the service registry.",
+        )
+    checked_at = utcnow()
+    if not args.confirmed:
+        runtime.state.set_pending_rollback(runtime.call_id, args.service_name)
+        pending = RollbackServiceResult(
+            service_name=args.service_name,
+            status=service.status,
+            version=service.version,
+            confirmation_required=True,
+            rolled_back=False,
+            checked_at=checked_at,
+        )
+        return ToolEnvelope(ok=True, result=pending.model_dump(mode="json"))
+
+    runtime.state.clear_pending_rollback(runtime.call_id)
+    previous_status = service.status
+    previous_version = service.version
+    if service.status == "healthy":
+        already = RollbackServiceResult(
+            service_name=args.service_name,
+            status=service.status,
+            version=service.version,
+            previous_status=previous_status,
+            previous_version=previous_version,
+            rolled_back=False,
+            checked_at=checked_at,
+        )
+        return ToolEnvelope(ok=True, result=already.model_dump(mode="json"))
+
+    restored = await runtime.state.rollback_service(args.service_name)
+    if restored is None:
+        return _error("rollback_failed", f"Could not roll back {args.service_name}.")
+    await runtime.state.broadcast("service.updated", restored)
+
+    incident_id: str | None = None
+    github_issue_url: str | None = None
+    existing = await runtime.state.get_active_incident(args.service_name)
+    if existing is not None:
+        note = (
+            f"Rolled back from {previous_version} to {restored.version}; "
+            "service is healthy."
+        )
+        base = existing.summary.strip()
+        if len(base) + len(note) + 1 > 1000:
+            base = base[: max(0, 1000 - len(note) - 1)].rstrip()
+        summary = f"{base} {note}".strip()
+        resolved = await _create_or_update_incident(
+            CreateOrUpdateIncidentArgs(
+                title=existing.title,
+                severity=existing.severity,
+                service_name=existing.service_name,
+                summary=summary,
+                status="resolved",
+            ),
+            runtime,
+        )
+        if resolved.ok and resolved.result is not None:
+            incident_id = resolved.result.get("id")
+            github_issue_url = resolved.result.get("github_issue_url")
+
+    result = RollbackServiceResult(
+        service_name=args.service_name,
+        status=restored.status,
+        version=restored.version,
+        previous_status=previous_status,
+        previous_version=previous_version,
+        rolled_back=True,
+        incident_id=incident_id,
+        github_issue_url=github_issue_url,
+        checked_at=checked_at,
+    )
+    return ToolEnvelope(ok=True, result=result.model_dump(mode="json"))
+
+
 async def _send_sms_summary(args: SendSmsSummaryArgs, runtime: ToolRuntime) -> ToolEnvelope:
     incident = await runtime.state.get_incident(args.incident_id)
     if incident is None:
@@ -372,6 +409,8 @@ async def dispatch_tool(
     try:
         if name == "run_service_diagnostic":
             return await _run_service_diagnostic(validated, runtime)  # type: ignore[arg-type]
+        if name == "rollback_service":
+            return await _rollback_service(validated, runtime)  # type: ignore[arg-type]
         if name == "create_or_update_incident":
             return await _create_or_update_incident(validated, runtime)  # type: ignore[arg-type]
         if name == "send_sms_summary":

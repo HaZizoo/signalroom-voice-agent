@@ -78,6 +78,11 @@ function ToolCard({ entry }: { entry: ToolEntry }) {
           />
           {running ? 'Running' : succeeded ? 'Completed' : 'Failed'}
         </span>
+        {entry.durationMs != null && (
+          <span className="rounded border border-slate-700 bg-slate-800/70 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+            {entry.durationMs} ms
+          </span>
+        )}
       </div>
       <p className="mt-1.5 break-words font-mono text-[11px] leading-relaxed text-slate-400">
         {summarizeArguments(entry)}
@@ -156,6 +161,11 @@ export function TranscriptPanel({ entries }: TranscriptPanelProps) {
                   {!entry.final && !interrupted && (
                     <span className="font-mono text-[10px] normal-case text-slate-500">
                       streaming
+                    </span>
+                  )}
+                  {!isCaller && entry.llmTtftMs != null && (
+                    <span className="font-mono text-[10px] normal-case text-slate-500">
+                      TTFT {entry.llmTtftMs} ms
                     </span>
                   )}
                 </div>

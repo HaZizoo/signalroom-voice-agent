@@ -107,10 +107,14 @@ def test_voice_tool_call_ack_streams_response_and_broadcasts_events(client_facto
                 assert completed_event["data"]["error"] is None
                 result = completed_event["data"]["result"]
                 assert result["service_name"] == "auth-api"
-                assert result["status"] == "degraded"
-                assert result["latency_ms"] == 615
-                assert result["error_rate"] == 0.047
+                assert result["status"] == "healthy"
+                assert result["latency_ms"] == 112
+                assert result["error_rate"] == 0.003
                 assert result["recent_deploy"]["status"] == "succeeded"
+                assert isinstance(completed_event["data"]["duration_ms"], int)
+                assert completed_event["data"]["duration_ms"] >= 0
+                assert isinstance(ack_event["data"]["llm_ttft_ms"], int)
+                assert ack_event["data"]["llm_ttft_ms"] >= 0
 
                 assert final_event["type"] == "transcript.chunk"
                 assert final_event["data"]["role"] == "agent"
@@ -126,7 +130,7 @@ def test_voice_tool_call_ack_streams_response_and_broadcasts_events(client_facto
     tool_messages = [message for message in second_messages if message["role"] == "tool"]
     assert len(tool_messages) == 1
     assert tool_messages[0]["tool_call_id"] == "call_diag"
-    assert '"status":"degraded"' in tool_messages[0]["content"]
+    assert '"status":"healthy"' in tool_messages[0]["content"]
     system_prompt = second_messages[0]["content"]
     assert "auth-api" in system_prompt
     assert "+15550100001" in system_prompt
@@ -618,7 +622,7 @@ def test_voice_max_tool_rounds_exhausted_speaks_tool_result_summary(client_facto
             frames = receive_voice_reply(voice)
             assert frames == [
                 {"type": "text", "token": ACK_DIAGNOSTIC, "last": False},
-                {"type": "text", "token": "payments worker is outage.", "last": True},
+                {"type": "text", "token": "payments worker is healthy.", "last": True},
             ]
 
         assert client.get("/api/incidents").json() == {"incidents": []}

@@ -141,9 +141,23 @@ def build_twiml(public_domain: str) -> str:
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         "<Response>\n"
         "  <Connect>\n"
-        f'    <ConversationRelay url="wss://{domain}/ws/voice" welcomeGreeting="{greeting}" />\n'
+        f'    <ConversationRelay url="wss://{domain}/ws/voice" welcomeGreeting="{greeting}" '
+        'dtmfDetection="true" reportInputDuringAgentSpeech="dtmf" '
+        'echoPromptFiltering="true" applicationReconnect="true" />\n'
         "  </Connect>\n"
         "</Response>\n"
+    )
+
+
+def build_sms_twiml(message: str) -> str:
+    """Build a TwiML response that sends one SMS reply message."""
+
+    escaped = html.escape(message, quote=True)
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<Response>"
+        f"<Message>{escaped}</Message>"
+        "</Response>"
     )
 
 

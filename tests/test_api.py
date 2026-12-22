@@ -85,6 +85,10 @@ def test_twiml_returns_conversationrelay_connect_xml(client_factory):
         assert relay is not None
         assert relay.attrib["url"] == "wss://test.example.com/ws/voice"
         assert relay.attrib["welcomeGreeting"] == WELCOME_GREETING
+        assert relay.attrib["dtmfDetection"] == "true"
+        assert relay.attrib["reportInputDuringAgentSpeech"] == "dtmf"
+        assert relay.attrib["echoPromptFiltering"] == "true"
+        assert relay.attrib["applicationReconnect"] == "true"
 
         empty = client.post("/twiml")
         assert empty.status_code == 200
@@ -135,7 +139,7 @@ def test_outbound_mock_call_runs_agent_and_completes(client_factory):
         assert llm.calls[0]["tools"] is not None
         tool_messages = [m for m in llm.calls[1]["messages"] if m["role"] == "tool"]
         assert len(tool_messages) == 1
-        assert '"status":"degraded"' in tool_messages[0]["content"]
+        assert '"status":"healthy"' in tool_messages[0]["content"]
 
 
 def test_outbound_mock_call_broadcasts_ordered_dashboard_events(client_factory):
@@ -145,11 +149,16 @@ def test_outbound_mock_call_broadcasts_ordered_dashboard_events(client_factory):
         with client.websocket_connect("/ws/dashboard") as dashboard:
             snapshot = dashboard.receive_json()
             assert snapshot["type"] == "snapshot"
-            assert snapshot["data"] == {
-                "calls": [],
-                "incidents": [],
-                "twilio_mock_mode": True,
+            assert snapshot["data"]["calls"] == []
+            assert snapshot["data"]["incidents"] == []
+            assert snapshot["data"]["twilio_mock_mode"] is True
+            services = snapshot["data"]["services"]
+            assert set(service["service_name"] for service in services) >= {
+                "payments-worker",
+                "checkout-api",
+                "auth-gateway",
             }
+            assert all(service["status"] == "healthy" for service in services)
 
             response = client.post("/api/calls/outbound", json={"to_number": "+15550100002"})
             assert response.status_code == 202

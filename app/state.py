@@ -26,6 +26,7 @@ from app.models import (
     DashboardEvent,
     DashboardEventType,
     Incident,
+    ServiceState,
     SnapshotData,
 )
 
@@ -71,7 +72,89 @@ CREATE TABLE IF NOT EXISTS caller_profiles (
     last_summary TEXT,
     last_incident_id TEXT
 );
+CREATE TABLE IF NOT EXISTS service_states (
+    service_name TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    latency_ms INTEGER NOT NULL,
+    error_rate REAL NOT NULL,
+    version TEXT NOT NULL,
+    fault_type TEXT,
+    updated_at TEXT NOT NULL
+);
 """
+
+
+@dataclass(frozen=True)
+class ServiceSeed:
+    healthy_version: str
+    bad_version: str
+    healthy_latency_ms: int
+    healthy_error_rate: float
+    outage_latency_ms: int
+    outage_error_rate: float
+    degraded_latency_ms: int
+    degraded_error_rate: float
+    deployed_by: str
+    commit: str
+    deploy_age_minutes: int = 720
+
+
+SERVICE_SEEDS: dict[str, ServiceSeed] = {
+    "checkout-api": ServiceSeed(
+        "v2.17.4", "v2.18.0", 214, 0.004, 1980, 0.734, 842, 0.064,
+        "priya.nair", "9f3c2a1", 14,
+    ),
+    "payments-api": ServiceSeed(
+        "v4.7.3", "v4.8.0", 128, 0.002, 2400, 0.712, 640, 0.052,
+        "liam.chen", "c81d4e2", 2880,
+    ),
+    "auth-service": ServiceSeed(
+        "v6.1.2", "v6.2.0", 73, 0.001, 2200, 0.655, 590, 0.041,
+        "ana.silva", "4be7f10", 720,
+    ),
+    "notifications-worker": ServiceSeed(
+        "v1.11.4", "v1.12.1", 54, 0.002, 1800, 0.702, 410, 0.031,
+        "omar.haddad", "d2a55c9", 36,
+    ),
+    "search-api": ServiceSeed(
+        "v3.4.0", "v3.5.0", 96, 0.003, 2100, 0.678, 520, 0.038,
+        "mei.tanaka", "7af091c", 7200,
+    ),
+    "auth-api": ServiceSeed(
+        "v3.8.0", "v3.8.1", 112, 0.003, 2300, 0.691, 615, 0.047,
+        "maya.khan", "6c1e9a4", 22,
+    ),
+    "payments-worker": ServiceSeed(
+        "v5.1.9", "v5.2.0", 128, 0.002, 3120, 0.812, 820, 0.061,
+        "diego.rossi", "b7f4d20", 9,
+    ),
+    "postgres-primary": ServiceSeed(
+        "16.3", "16.4", 18, 0.002, 950, 0.512, 220, 0.028,
+        "platform.team", "pg16.3", 43200,
+    ),
+    "cdn-edge": ServiceSeed(
+        "edge-2026.12.3", "edge-2026.12.4", 41, 0.004, 1400, 0.588, 310, 0.034,
+        "nora.ibrahim", "a1b2c3d", 180,
+    ),
+    "auth-gateway": ServiceSeed(
+        "v6.1.2", "v6.2.0", 68, 0.001, 2400, 0.688, 615, 0.047,
+        "ana.silva", "5ad0c77", 300,
+    ),
+}
+
+
+def _service_from_row(row: sqlite3.Row) -> ServiceState:
+    seed = SERVICE_SEEDS.get(row["service_name"])
+    return ServiceState(
+        service_name=row["service_name"],
+        status=row["status"],
+        latency_ms=int(row["latency_ms"]),
+        error_rate=float(row["error_rate"]),
+        version=row["version"],
+        healthy_version=seed.healthy_version if seed is not None else row["version"],
+        fault_type=row["fault_type"],
+        updated_at=parse_iso(row["updated_at"]),
+    )
 
 
 def utcnow() -> datetime:
@@ -150,6 +233,10 @@ class LiveCall:
     ended: bool = False
     session_id: str | None = None
     caller_memory: CallerMemory | None = None
+    silence_task: asyncio.Task[Any] | None = None
+    silence_started_at: float | None = None
+    silence_prompted: bool = False
+    silence_closing: bool = False
 
     @property
     def call_id(self) -> str:
@@ -333,6 +420,7 @@ class AppState:
         self._rate_lock = asyncio.Lock()
         self._rate_buckets: dict[str, deque[float]] = {}
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._pending_rollbacks: dict[str, str] = {}
         self._init_db()
 
     # ----- database plumbing -------------------------------------------------
@@ -351,8 +439,146 @@ class AppState:
             connection.execute("PRAGMA journal_mode = WAL")
             connection.executescript(_SCHEMA)
             migrate_schema(connection)
+            self._seed_services(connection)
         finally:
             connection.close()
+
+    @staticmethod
+    def _seed_services(connection: sqlite3.Connection) -> None:
+        now_text = iso_z(utcnow())
+        for service_name, seed in SERVICE_SEEDS.items():
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO service_states (
+                    service_name, status, latency_ms, error_rate, version, fault_type, updated_at
+                ) VALUES (?, 'healthy', ?, ?, ?, NULL, ?)
+                """,
+                (
+                    service_name,
+                    seed.healthy_latency_ms,
+                    seed.healthy_error_rate,
+                    seed.healthy_version,
+                    now_text,
+                ),
+            )
+
+    # ----- live service fault registry --------------------------------------
+
+    async def list_services(self) -> list[ServiceState]:
+        async with self._db_lock:
+            connection = self._connect()
+            try:
+                rows = connection.execute("SELECT * FROM service_states").fetchall()
+            finally:
+                connection.close()
+        by_name = {row["service_name"]: _service_from_row(row) for row in rows}
+        return [by_name[name] for name in SERVICE_SEEDS if name in by_name]
+
+    async def get_service(self, service_name: str) -> ServiceState | None:
+        if service_name not in SERVICE_SEEDS:
+            return None
+        async with self._db_lock:
+            connection = self._connect()
+            try:
+                row = connection.execute(
+                    "SELECT * FROM service_states WHERE service_name = ?", (service_name,)
+                ).fetchone()
+                return _service_from_row(row) if row else None
+            finally:
+                connection.close()
+
+    async def trigger_service_fault(
+        self, service_name: str, fault_type: str = "outage"
+    ) -> ServiceState | None:
+        seed = SERVICE_SEEDS.get(service_name)
+        if seed is None:
+            return None
+        if fault_type == "degraded":
+            status = "degraded"
+            latency_ms = seed.degraded_latency_ms
+            error_rate = seed.degraded_error_rate
+        else:
+            status = "outage"
+            latency_ms = seed.outage_latency_ms
+            error_rate = seed.outage_error_rate
+        now_text = iso_z(utcnow())
+        async with self._db_lock:
+            connection = self._connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    """
+                    UPDATE service_states
+                    SET status = ?, latency_ms = ?, error_rate = ?, version = ?,
+                        fault_type = ?, updated_at = ?
+                    WHERE service_name = ?
+                    """,
+                    (
+                        status,
+                        latency_ms,
+                        error_rate,
+                        seed.bad_version,
+                        status,
+                        now_text,
+                        service_name,
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM service_states WHERE service_name = ?", (service_name,)
+                ).fetchone()
+                connection.execute("COMMIT")
+                return _service_from_row(row) if row else None
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+            finally:
+                connection.close()
+
+    async def rollback_service(self, service_name: str) -> ServiceState | None:
+        seed = SERVICE_SEEDS.get(service_name)
+        if seed is None:
+            return None
+        now_text = iso_z(utcnow())
+        async with self._db_lock:
+            connection = self._connect()
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    """
+                    UPDATE service_states
+                    SET status = 'healthy', latency_ms = ?, error_rate = ?, version = ?,
+                        fault_type = NULL, updated_at = ?
+                    WHERE service_name = ?
+                    """,
+                    (
+                        seed.healthy_latency_ms,
+                        seed.healthy_error_rate,
+                        seed.healthy_version,
+                        now_text,
+                        service_name,
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM service_states WHERE service_name = ?", (service_name,)
+                ).fetchone()
+                connection.execute("COMMIT")
+                return _service_from_row(row) if row else None
+            except BaseException:
+                if connection.in_transaction:
+                    connection.execute("ROLLBACK")
+                raise
+            finally:
+                connection.close()
+
+    def set_pending_rollback(self, call_id: str, service_name: str) -> None:
+        self._pending_rollbacks[call_id] = service_name
+
+    def get_pending_rollback(self, call_id: str) -> str | None:
+        return self._pending_rollbacks.get(call_id)
+
+    def clear_pending_rollback(self, call_id: str) -> None:
+        self._pending_rollbacks.pop(call_id, None)
 
     # ----- calls -------------------------------------------------------------
 
@@ -824,6 +1050,45 @@ class AppState:
             finally:
                 connection.close()
 
+    async def latest_open_incident_for_caller(self, caller_number: str | None) -> Incident | None:
+        key = normalize_caller_number(caller_number)
+        if key is None:
+            return None
+        async with self._db_lock:
+            connection = self._connect()
+            try:
+                row = connection.execute(
+                    """
+                    SELECT * FROM incidents
+                    WHERE caller_number = ? AND status <> 'resolved'
+                    ORDER BY updated_at DESC, rowid DESC
+                    LIMIT 1
+                    """,
+                    (key,),
+                ).fetchone()
+                return _incident_from_row(row) if row else None
+            finally:
+                connection.close()
+
+    async def list_open_incidents_for_caller(self, caller_number: str | None) -> list[Incident]:
+        key = normalize_caller_number(caller_number)
+        if key is None:
+            return []
+        async with self._db_lock:
+            connection = self._connect()
+            try:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM incidents
+                    WHERE caller_number = ? AND status <> 'resolved'
+                    ORDER BY updated_at DESC, rowid DESC
+                    """,
+                    (key,),
+                ).fetchall()
+                return [_incident_from_row(row) for row in rows]
+            finally:
+                connection.close()
+
     async def record_call_memory(
         self,
         caller_number: str | None,
@@ -897,9 +1162,11 @@ class AppState:
     async def snapshot(self, *, twilio_mock_mode: bool) -> SnapshotData:
         calls = await self.list_calls(100)
         incidents = await self.list_incidents()
+        services = await self.list_services()
         return SnapshotData(
             calls=calls,
             incidents=incidents,
+            services=services,
             twilio_mock_mode=twilio_mock_mode,
         )
 
@@ -915,6 +1182,9 @@ class AppState:
             if live.timer_task is not None and not live.timer_task.done():
                 live.timer_task.cancel()
                 tasks.add(live.timer_task)
+            if live.silence_task is not None and not live.silence_task.done():
+                live.silence_task.cancel()
+                tasks.add(live.silence_task)
             turn = live.active_turn
             turn_task = getattr(turn, "task", None) if turn is not None else None
             if turn_task is not None and not turn_task.done():

@@ -27,6 +27,8 @@ os.environ["TWILIO_AUTH_TOKEN"] = ""
 os.environ["TWILIO_PHONE_NUMBER"] = ""
 os.environ["PUBLIC_DOMAIN"] = "test.example.com"
 os.environ["TWILIO_MOCK_MODE"] = "true"
+os.environ["GITHUB_TOKEN"] = ""
+os.environ["GITHUB_REPO"] = ""
 os.environ["SIGNALROOM_DB_PATH"] = str(_IMPORT_DB)
 
 from fastapi.testclient import TestClient  # noqa: E402

@@ -20,15 +20,16 @@ from app.twilio_client import MockTwilioGateway
 from conftest import FailingGateway, MOCK_SMS_SID_RE
 
 EXPECTED_FIXTURES = {
-    "checkout-api": ("degraded", 842, 0.064),
+    "checkout-api": ("healthy", 214, 0.004),
     "payments-api": ("healthy", 128, 0.002),
     "auth-service": ("healthy", 73, 0.001),
-    "notifications-worker": ("degraded", 410, 0.031),
+    "notifications-worker": ("healthy", 54, 0.002),
     "search-api": ("healthy", 96, 0.003),
-    "auth-api": ("degraded", 615, 0.047),
-    "payments-worker": ("outage", 3120, 0.812),
-    "postgres-primary": ("degraded", 18, 0.021),
+    "auth-api": ("healthy", 112, 0.003),
+    "payments-worker": ("healthy", 128, 0.002),
+    "postgres-primary": ("healthy", 18, 0.002),
     "cdn-edge": ("healthy", 41, 0.004),
+    "auth-gateway": ("healthy", 68, 0.001),
 }
 
 

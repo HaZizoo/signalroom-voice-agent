@@ -7,12 +7,13 @@ import inspect
 import logging
 import os
 import re
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response
 
@@ -20,7 +21,12 @@ from app.config import GuardrailSettings, Settings
 from app.db import GitHubIssuesClient, normalize_caller_number
 from app.models import (
     MAX_DURATION_MESSAGE,
+    SILENCE_CHECK_IN,
+    SILENCE_HANGUP_MESSAGE,
     CallListResponse,
+    ChaosTriggerRequest,
+    ChaosTriggerResponse,
+    CreateOrUpdateIncidentArgs,
     ErrorDetail,
     HealthResponse,
     Incident,
@@ -32,16 +38,24 @@ from app.models import (
     RelayInterrupt,
     RelayPrompt,
     RelaySetup,
+    ServiceListResponse,
+    ServiceState,
+    SmsReceivedData,
+    ToolCompletedData,
+    ToolEnvelope,
+    ToolError,
+    ToolStartedData,
     TranscriptChunkData,
 )
 from app.state import AppState, LiveCall, utcnow
-from app.tools import ToolRuntime  # re-exported for tests and future adapters
+from app.tools import ToolRuntime, dispatch_tool  # re-exported for tests and future adapters
 from app.twilio_client import (
     RelaySink,
     SimulatedRelaySink,
     TwilioGateway,
     TwilioGatewayError,
     WebSocketRelaySink,
+    build_sms_twiml,
     build_twiml,
     make_gateway,
     parse_relay_event,
@@ -53,8 +67,15 @@ logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = PROJECT_ROOT / "signalroom.db"
 
-def mock_prompt_for(to_number: str | None) -> str:
+def mock_prompt_for(to_number: str | None, *, alert_service: ServiceState | None = None) -> str:
     recipient = to_number or "me"
+    if alert_service is not None:
+        return (
+            f"Live outage alert: {alert_service.service_name} is {alert_service.status} on "
+            f"version {alert_service.version} with {alert_service.latency_ms} ms latency and "
+            f"{alert_service.error_rate * 100:.1f}% errors. Diagnose it, open a SEV-1 "
+            f"incident for it, and send an SMS summary to {recipient}."
+        )
     return (
         "Diagnose payments-worker, open a SEV-1 incident for it, "
         f"and send an SMS summary to {recipient}."
@@ -171,6 +192,190 @@ def create_app(
 
     # ------------------------------------------------------------------ HTTP
 
+    async def _start_outbound_call(
+        to_number: str, *, alert_service: ServiceState | None = None
+    ) -> Any:
+        allowed, retry_after = await state.check_outbound_rate_limit(to_number)
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail=_error_detail(
+                    "outbound_rate_limited",
+                    "Too many outbound calls to this number. Try again later.",
+                ),
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        try:
+            provider_call = await gateway.place_call(to_number)
+        except TwilioGatewayError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=_error_detail(
+                    "twilio_error",
+                    str(exc) or "The call provider rejected the request.",
+                ),
+            ) from exc
+        except Exception as exc:
+            logger.exception("Unexpected outbound call gateway error")
+            raise HTTPException(
+                status_code=502,
+                detail=_error_detail("twilio_error", "The call provider rejected the request."),
+            ) from exc
+
+        is_mock = settings.twilio_mock_mode
+        memory = await state.get_caller_memory(to_number)
+        call = await state.create_call(
+            provider_call_sid=provider_call.sid,
+            direction="outbound",
+            mode="mock" if is_mock else "twilio",
+            from_number=None if is_mock else (settings.twilio_phone_number or None),
+            to_number=to_number,
+            status="queued",
+            started_at=utcnow(),
+            returning_caller=memory.returning,
+            prior_call_count=memory.prior_call_count,
+        )
+        await state.broadcast("call.updated", call)
+
+        if is_mock:
+            task = asyncio.create_task(
+                _run_mock_call(call.provider_call_sid, alert_service=alert_service),
+                name=f"mock-call-{call.provider_call_sid[-6:]}",
+            )
+            state.track_task(task)
+
+        return call
+
+    async def _handle_inbound_sms(from_raw: str, body: str) -> SmsReceivedData:
+        received_at = utcnow()
+        caller_key = normalize_caller_number(from_raw)
+        text = " ".join(body.split())
+        command_token = text.split(" ", 1)[0].upper() if text else ""
+        command = "unknown"
+        incident_id: str | None = None
+        reply: str
+
+        if caller_key is None:
+            reply = "I could not read your phone number, so no incident was changed."
+            data = SmsReceivedData(
+                from_number=from_raw or "unknown",
+                body=body,
+                command=command,
+                incident_id=None,
+                reply=reply,
+                received_at=received_at,
+            )
+            await state.broadcast("sms.received", data)
+            return data
+
+        resolve_match = re.fullmatch(
+            r"RESOLVE(?:\s+(INC-[0-9]{3,}))?", text, flags=re.IGNORECASE
+        )
+        if resolve_match is not None:
+            command = "resolve"
+            requested_id = resolve_match.group(1)
+            target: Incident | None
+            if requested_id:
+                target = await state.get_incident(requested_id.upper())
+            else:
+                target = await state.latest_open_incident_for_caller(caller_key)
+
+            if target is None:
+                if requested_id:
+                    reply = f"Incident {requested_id.upper()} was not found."
+                else:
+                    reply = "You have no open incidents to resolve."
+            elif target.status == "resolved":
+                incident_id = target.id
+                reply = f"Incident {target.id} is already resolved."
+            else:
+                resolved_args = CreateOrUpdateIncidentArgs(
+                    title=target.title,
+                    severity=target.severity,
+                    service_name=target.service_name,
+                    summary=target.summary,
+                    status="resolved",
+                )
+                resolved = await state.upsert_incident(
+                    resolved_args, caller_number=caller_key
+                )
+                if resolved is None:
+                    reply = f"Incident {target.id} could not be resolved."
+                else:
+                    incident_id = resolved.id
+                    github = getattr(state, "github", None)
+                    if (
+                        resolved.github_issue_number
+                        and github is not None
+                        and getattr(github, "configured", False)
+                    ):
+                        issue_number = resolved.github_issue_number
+                        try:
+                            await github.add_comment(
+                                issue_number,
+                                f"Resolved via SMS from {caller_key}.",
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "GitHub comment failed for %s (#%s): %s",
+                                resolved.id,
+                                issue_number,
+                                exc,
+                            )
+                        try:
+                            await github.close_issue(issue_number)
+                        except Exception as exc:
+                            logger.warning(
+                                "GitHub close failed for %s (#%s): %s",
+                                resolved.id,
+                                issue_number,
+                                exc,
+                            )
+                    restored: ServiceState | None = None
+                    service = await state.get_service(resolved.service_name)
+                    if service is not None and service.status != "healthy":
+                        restored = await state.rollback_service(resolved.service_name)
+                        if restored is not None:
+                            await state.broadcast("service.updated", restored)
+                    await state.broadcast("incident.updated", resolved)
+                    if restored is not None:
+                        reply = (
+                            f"Incident {resolved.id} on {resolved.service_name} is resolved. "
+                            "The service is healthy again."
+                        )
+                    else:
+                        reply = (
+                            f"Incident {resolved.id} on {resolved.service_name} is resolved."
+                        )
+        elif command_token == "STATUS":
+            command = "status"
+            open_incidents = await state.list_open_incidents_for_caller(caller_key)
+            if not open_incidents:
+                reply = "You have no open incidents."
+            else:
+                incident_id = open_incidents[0].id
+                reply = " ".join(
+                    f"{incident.id} on {incident.service_name} is {incident.status}."
+                    for incident in open_incidents[:3]
+                )
+        else:
+            reply = (
+                "Send RESOLVE or RESOLVE INC-001 to close an incident, "
+                "or STATUS to check open incidents."
+            )
+
+        data = SmsReceivedData(
+            from_number=caller_key,
+            body=body,
+            command=command,
+            incident_id=incident_id,
+            reply=reply,
+            received_at=received_at,
+        )
+        await state.broadcast("sms.received", data)
+        return data
+
     @app.get("/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
         return HealthResponse(
@@ -191,63 +396,60 @@ def create_app(
     async def list_calls() -> CallListResponse:
         return CallListResponse(calls=await state.list_calls(100))
 
+    @app.get("/api/services", response_model=ServiceListResponse)
+    async def list_services() -> ServiceListResponse:
+        return ServiceListResponse(services=await state.list_services())
+
     @app.post("/api/calls/outbound", response_model=OutboundCallResponse, status_code=202)
     async def create_outbound_call(request: OutboundCallRequest) -> OutboundCallResponse:
-        allowed, retry_after = await state.check_outbound_rate_limit(request.to_number)
-        if not allowed:
-            raise HTTPException(
-                status_code=429,
-                detail=_error_detail(
-                    "outbound_rate_limited",
-                    "Too many outbound calls to this number. Try again later.",
-                ),
-                headers={"Retry-After": str(retry_after)},
-            )
-
-        try:
-            provider_call = await gateway.place_call(request.to_number)
-        except TwilioGatewayError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=_error_detail(
-                    "twilio_error",
-                    str(exc) or "The call provider rejected the request.",
-                ),
-            ) from exc
-        except Exception as exc:
-            logger.exception("Unexpected outbound call gateway error")
-            raise HTTPException(
-                status_code=502,
-                detail=_error_detail("twilio_error", "The call provider rejected the request."),
-            ) from exc
-
-        is_mock = settings.twilio_mock_mode
-        memory = await state.get_caller_memory(request.to_number)
-        call = await state.create_call(
-            provider_call_sid=provider_call.sid,
-            direction="outbound",
-            mode="mock" if is_mock else "twilio",
-            from_number=None if is_mock else (settings.twilio_phone_number or None),
-            to_number=request.to_number,
-            status="queued",
-            started_at=utcnow(),
-            returning_caller=memory.returning,
-            prior_call_count=memory.prior_call_count,
-        )
-        await state.broadcast("call.updated", call)
-
-        if is_mock:
-            task = asyncio.create_task(
-                _run_mock_call(call.provider_call_sid),
-                name=f"mock-call-{call.provider_call_sid[-6:]}",
-            )
-            state.track_task(task)
-
+        call = await _start_outbound_call(request.to_number)
         return OutboundCallResponse(call=call)
+
+    @app.post("/api/chaos/trigger", response_model=ChaosTriggerResponse, status_code=202)
+    async def trigger_chaos(request: ChaosTriggerRequest) -> ChaosTriggerResponse:
+        service = await state.trigger_service_fault(request.service_name, request.fault_type)
+        if service is None:
+            raise HTTPException(
+                status_code=404,
+                detail=_error_detail(
+                    "service_not_found",
+                    f"Service {request.service_name} is not in the service registry.",
+                ),
+            )
+        await state.broadcast("service.updated", service)
+        call = await _start_outbound_call(
+            request.to_number, alert_service=service
+        )
+        return ChaosTriggerResponse(service=service, call=call)
+
+    @app.post("/sms/inbound")
+    async def sms_inbound(request: Request) -> Response:
+        content_type = request.headers.get("content-type", "").lower()
+        from_raw: Any = None
+        body_raw: Any = None
+        if "application/json" in content_type:
+            try:
+                payload = await request.json()
+            except Exception:
+                payload = None
+            if isinstance(payload, dict):
+                from_raw = payload.get("From", payload.get("from", payload.get("from_number")))
+                body_raw = payload.get("Body", payload.get("body"))
+        else:
+            try:
+                form = await request.form()
+            except Exception:
+                form = {}
+            from_raw = form.get("From") or form.get("from")
+            body_raw = form.get("Body") or form.get("body")
+        data = await _handle_inbound_sms(str(from_raw or ""), str(body_raw or ""))
+        return Response(content=build_sms_twiml(data.reply), media_type="application/xml")
 
     # -------------------------------------------------------- mock simulation
 
-    async def _run_mock_call(provider_call_sid: str) -> None:
+    async def _run_mock_call(
+        provider_call_sid: str, *, alert_service: ServiceState | None = None
+    ) -> None:
         live: LiveCall | None = None
         try:
             record = await state.get_call_by_sid(provider_call_sid)
@@ -265,7 +467,7 @@ def create_app(
             await state.broadcast("call.updated", connected)
 
             turn_id = str(uuid.uuid4())
-            prompt = mock_prompt_for(connected.to_number)
+            prompt = mock_prompt_for(connected.to_number, alert_service=alert_service)
             await state.broadcast(
                 "transcript.chunk",
                 TranscriptChunkData(
@@ -385,6 +587,8 @@ def create_app(
             live = await state.sessions.create_or_get(record)
             live.session_id = first_event.session_id
             live.caller_memory = await state.get_caller_memory(live.caller_number)
+            live.silence_started_at = time.monotonic()
+            live.silence_prompted = False
             await state.broadcast("call.updated", record)
         except Exception:
             logger.exception("Voice setup failed for %s", first_event.call_sid)
@@ -393,6 +597,186 @@ def create_app(
             except Exception:
                 pass
             return
+
+        async def _speak_app_message(text: str) -> None:
+            try:
+                await sink.send_text(text, last=True)
+            except Exception:
+                logger.info("Could not send app speech for %s", live.provider_call_sid)
+            live.history.append({"role": "assistant", "content": text})
+            try:
+                await state.broadcast(
+                    "transcript.chunk",
+                    TranscriptChunkData(
+                        call_id=live.call_id,
+                        turn_id=str(uuid.uuid4()),
+                        role="agent",
+                        text=text,
+                        final=True,
+                        interrupted=False,
+                    ),
+                )
+            except Exception:
+                logger.exception("Could not broadcast app transcript for %s", live.provider_call_sid)
+
+        async def _handle_dtmf(digit: str) -> None:
+            live.silence_started_at = time.monotonic()
+            live.silence_prompted = False
+            pending = state.get_pending_rollback(live.call_id)
+            if pending is None:
+                logger.info(
+                    "Ignoring DTMF digit %s with no pending confirmation on %s",
+                    digit,
+                    live.provider_call_sid,
+                )
+                return
+            if digit not in {"1", "2"}:
+                logger.info("Ignoring DTMF digit %s for rollback on %s", digit, live.provider_call_sid)
+                return
+
+            active = live.active_turn
+            if (
+                active is not None
+                and not active.finished
+                and active.task is not None
+                and not active.task.done()
+            ):
+                await agent.interrupt(live, None)
+
+            if digit == "2":
+                state.clear_pending_rollback(live.call_id)
+                await _speak_app_message("Rollback cancelled. The service is not changed.")
+                return
+
+            tool_call_id = f"dtmf-{uuid.uuid4().hex[:12]}"
+            turn_id = str(uuid.uuid4())
+            runtime = ToolRuntime(
+                state=state,
+                gateway=gateway,
+                call_id=live.call_id,
+                caller_number=live.caller_number,
+            )
+            arguments = {"service_name": pending, "confirmed": True}
+            await state.broadcast(
+                "tool.started",
+                ToolStartedData(
+                    call_id=live.call_id,
+                    turn_id=turn_id,
+                    tool_call_id=tool_call_id,
+                    name="rollback_service",
+                    arguments=arguments,
+                ),
+            )
+            started = time.perf_counter()
+            try:
+                envelope = await dispatch_tool("rollback_service", arguments, runtime)
+            except Exception:
+                logger.exception("DTMF rollback failed for %s", live.provider_call_sid)
+                envelope = ToolEnvelope(
+                    ok=False,
+                    error=ToolError(code="tool_error", message="The rollback failed."),
+                )
+            duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
+            state.clear_pending_rollback(live.call_id)
+            await state.broadcast(
+                "tool.completed",
+                ToolCompletedData(
+                    call_id=live.call_id,
+                    turn_id=turn_id,
+                    tool_call_id=tool_call_id,
+                    name="rollback_service",
+                    ok=envelope.ok,
+                    result=envelope.result,
+                    error=envelope.error,
+                    duration_ms=duration_ms,
+                ),
+            )
+            spoken_service = pending.replace("-", " ")
+            spoken_service = spoken_service[:1].upper() + spoken_service[1:]
+            if envelope.ok and envelope.result is not None:
+                if envelope.result.get("rolled_back"):
+                    text = f"Rollback confirmed. {spoken_service} is healthy again."
+                else:
+                    text = f"Rollback confirmed. {spoken_service} is already healthy."
+            else:
+                text = "Sorry, the rollback failed, so please try again."
+            await _speak_app_message(text)
+
+        async def _silence_timer() -> None:
+            try:
+                while not live.ended:
+                    await asyncio.sleep(0.02)
+                    if live.ended:
+                        return
+                    active = live.active_turn
+                    if (
+                        active is not None
+                        and not active.finished
+                        and active.task is not None
+                        and not active.task.done()
+                    ):
+                        live.silence_started_at = None
+                        live.silence_prompted = False
+                        continue
+                    now = time.monotonic()
+                    if live.silence_started_at is None:
+                        live.silence_started_at = now
+                        live.silence_prompted = False
+                        continue
+                    silent_for = now - live.silence_started_at
+                    if (
+                        not live.silence_prompted
+                        and silent_for >= guardrails.silence_prompt_seconds
+                    ):
+                        live.silence_prompted = True
+                        await _speak_app_message(SILENCE_CHECK_IN)
+                    if silent_for >= guardrails.silence_hangup_seconds:
+                        await _close_for_silence()
+                        return
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception("Silence timer failed for %s", live.provider_call_sid)
+
+        async def _close_for_silence() -> None:
+            async with live.close_lock:
+                if live.ended:
+                    return
+                live.silence_closing = True
+                live.ended = True
+                await agent.cancel(live, "silence_timeout")
+                await _speak_app_message(SILENCE_HANGUP_MESSAGE)
+                try:
+                    await sink.send_end()
+                except Exception:
+                    logger.info("Could not send end frame for %s", live.provider_call_sid)
+                try:
+                    await websocket.close(code=1000)
+                except Exception:
+                    pass
+                try:
+                    ended = await state.update_call(
+                        live.provider_call_sid,
+                        status="completed",
+                        end_reason="silence_timeout",
+                        ended_at=utcnow(),
+                    )
+                    if ended is not None:
+                        live.call = ended
+                    try:
+                        await _record_caller_memory(state, live)
+                    except Exception:
+                        logger.exception(
+                            "Could not persist caller memory for %s", live.provider_call_sid
+                        )
+                    if ended is not None:
+                        await state.broadcast("call.updated", ended)
+                except Exception:
+                    logger.exception(
+                        "Could not persist silence close for %s", live.provider_call_sid
+                    )
+                state.clear_pending_rollback(live.call_id)
+                await state.sessions.remove(live.provider_call_sid)
 
         async def _duration_timer() -> None:
             try:
@@ -457,11 +841,16 @@ def create_app(
                         await state.broadcast("call.updated", ended)
                 except Exception:
                     logger.exception("Could not persist max-duration close for %s", live.provider_call_sid)
+                state.clear_pending_rollback(live.call_id)
                 await state.sessions.remove(live.provider_call_sid)
 
         live.timer_task = asyncio.create_task(
             _duration_timer(),
             name=f"call-timer-{live.provider_call_sid[-6:]}",
+        )
+        live.silence_task = asyncio.create_task(
+            _silence_timer(),
+            name=f"silence-timer-{live.provider_call_sid[-6:]}",
         )
 
         try:
@@ -475,7 +864,7 @@ def create_app(
                 if isinstance(event, RelaySetup):
                     continue
                 if isinstance(event, RelayDtmf):
-                    logger.info("Ignoring DTMF digit for %s", live.provider_call_sid)
+                    await _handle_dtmf(event.digit)
                     continue
                 if isinstance(event, RelayInterrupt):
                     active = live.active_turn
@@ -498,6 +887,8 @@ def create_app(
                         else:
                             await agent.wait_for_idle(live)
 
+                    live.silence_started_at = None
+                    live.silence_prompted = False
                     turn_id = str(uuid.uuid4())
                     await state.broadcast(
                         "transcript.chunk",
@@ -521,6 +912,19 @@ def create_app(
             await _finalize_voice(live, server_error)
 
     async def _finalize_voice(live: LiveCall, server_error: BaseException | None) -> None:
+        silence = live.silence_task
+        if silence is not None and not silence.done() and silence is not asyncio.current_task():
+            if live.silence_closing:
+                try:
+                    await silence
+                except (asyncio.CancelledError, Exception):
+                    pass
+            else:
+                silence.cancel()
+                try:
+                    await silence
+                except (asyncio.CancelledError, Exception):
+                    pass
         if not live.ended:
             timer = live.timer_task
             if timer is not None and not timer.done() and timer is not asyncio.current_task():
@@ -566,6 +970,7 @@ def create_app(
                     except Exception:
                         pass
 
+        state.clear_pending_rollback(live.call_id)
         await state.sessions.remove(live.provider_call_sid)
 
     return app

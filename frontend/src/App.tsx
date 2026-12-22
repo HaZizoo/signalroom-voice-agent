@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { ChaosSwitchPanel } from './components/ChaosSwitchPanel';
 import { Header } from './components/Header';
 import { IncidentPanel } from './components/IncidentPanel';
 import { TranscriptPanel } from './components/TranscriptPanel';
@@ -21,6 +22,7 @@ import type {
   DashboardEvent,
   HealthResponse,
   Incident,
+  ServiceState,
   TranscriptEntry,
 } from './types';
 
@@ -42,6 +44,8 @@ export default function App() {
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [transcript, setTranscript] = useState<TranscriptEntry[]>([]);
   const [smsLog, setSmsLog] = useState<SmsLogEntry[]>([]);
+  const [services, setServices] = useState<ServiceState[]>([]);
+  const [phone, setPhone] = useState('');
   const [mockMode, setMockMode] = useState<boolean | null>(null);
 
   const handleEvent = useCallback((event: DashboardEvent) => {
@@ -49,6 +53,9 @@ export default function App() {
       case 'snapshot': {
         setCalls(sortCalls(event.data.calls ?? []));
         setIncidents(sortIncidents(event.data.incidents ?? []));
+        if (Array.isArray(event.data.services)) {
+          setServices(event.data.services);
+        }
         const snapshotMode = event.data.twilio_mock_mode;
         if (typeof snapshotMode === 'boolean') {
           setMockMode(snapshotMode);
@@ -76,6 +83,18 @@ export default function App() {
       case 'tool.completed':
         setTranscript((previous) => applyToolCompleted(previous, event.data));
         break;
+      case 'service.updated':
+        setServices((previous) => {
+          const exists = previous.some(
+            (item) => item.service_name === event.data.service_name,
+          );
+          return exists
+            ? previous.map((item) =>
+                item.service_name === event.data.service_name ? event.data : item,
+              )
+            : [...previous, event.data];
+        });
+        break;
     }
   }, []);
 
@@ -88,14 +107,19 @@ export default function App() {
     const controller = new AbortController();
 
     async function hydrate() {
-      const [incidentsResult, callsResult, healthResult] = await Promise.allSettled([
-        fetchJson<{ incidents: Incident[] }>(
-          `${API_BASE_URL}/api/incidents`,
-          controller.signal,
-        ),
-        fetchJson<{ calls: CallRecord[] }>(`${API_BASE_URL}/api/calls`, controller.signal),
-        fetchJson<HealthResponse>(`${API_BASE_URL}/health`, controller.signal),
-      ]);
+      const [incidentsResult, callsResult, servicesResult, healthResult] =
+        await Promise.allSettled([
+          fetchJson<{ incidents: Incident[] }>(
+            `${API_BASE_URL}/api/incidents`,
+            controller.signal,
+          ),
+          fetchJson<{ calls: CallRecord[] }>(`${API_BASE_URL}/api/calls`, controller.signal),
+          fetchJson<{ services: ServiceState[] }>(
+            `${API_BASE_URL}/api/services`,
+            controller.signal,
+          ),
+          fetchJson<HealthResponse>(`${API_BASE_URL}/health`, controller.signal),
+        ]);
       if (controller.signal.aborted) return;
 
       if (incidentsResult.status === 'fulfilled') {
@@ -103,6 +127,9 @@ export default function App() {
       }
       if (callsResult.status === 'fulfilled') {
         setCalls(sortCalls(callsResult.value.calls ?? []));
+      }
+      if (servicesResult.status === 'fulfilled') {
+        setServices(servicesResult.value.services ?? []);
       }
       if (healthResult.status === 'fulfilled') {
         const mock = healthResult.value.twilio_mock_mode;
@@ -125,6 +152,18 @@ export default function App() {
     return () => controller.abort();
   }, [connectionEpoch]);
 
+  const ttftValues = transcript.flatMap((entry) =>
+    entry.kind === 'message' &&
+    entry.role === 'agent' &&
+    typeof entry.llmTtftMs === 'number'
+      ? [entry.llmTtftMs]
+      : [],
+  );
+  const avgTtftMs =
+    ttftValues.length > 0
+      ? Math.round(ttftValues.reduce((sum, value) => sum + value, 0) / ttftValues.length)
+      : null;
+
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
       <Header connection={connection} mockMode={mockMode} dialInNumber={DIAL_IN_NUMBER} />
@@ -136,8 +175,15 @@ export default function App() {
       )}
 
       <main className="mx-auto grid max-w-[1600px] grid-cols-1 gap-4 px-4 py-4 sm:px-6 lg:h-[calc(100vh-4.5rem)] lg:grid-cols-12 lg:overflow-hidden">
-        <div className="flex min-h-0 flex-col lg:col-span-3">
-          <TriggerCallPanel apiBaseUrl={API_BASE_URL} calls={calls} />
+        <div className="flex min-h-0 flex-col gap-4 lg:col-span-3">
+          <ChaosSwitchPanel apiBaseUrl={API_BASE_URL} services={services} phone={phone} />
+          <TriggerCallPanel
+            apiBaseUrl={API_BASE_URL}
+            calls={calls}
+            phone={phone}
+            onPhoneChange={setPhone}
+            avgTtftMs={avgTtftMs}
+          />
         </div>
 
         <div className="flex min-h-0 flex-col lg:col-span-6">
@@ -145,7 +191,12 @@ export default function App() {
         </div>
 
         <div className="flex min-h-0 flex-col lg:col-span-3">
-          <IncidentPanel incidents={incidents} smsLog={smsLog} />
+          <IncidentPanel
+            incidents={incidents}
+            smsLog={smsLog}
+            apiBaseUrl={API_BASE_URL}
+            mockMode={mockMode === true}
+          />
         </div>
       </main>
     </div>

@@ -8,6 +8,7 @@ import inspect
 import json
 import logging
 import re
+import time
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -23,6 +24,8 @@ from app.models import (
     ACK_MIXED,
     ACK_SMS,
     FALLBACK_MESSAGE,
+    FALLBACK_TIMEOUT_MESSAGE,
+    FALLBACK_TOOL_MESSAGE,
     MAX_DURATION_MESSAGE,
     ToolCompletedData,
     ToolEnvelope,
@@ -331,6 +334,8 @@ class ActiveTurn:
     interrupt_utterance: str | None = None
     inflight_tool: asyncio.Task[Any] | None = None
     tool_call_count: int = 0
+    started_at: float = field(default_factory=time.perf_counter)
+    llm_ttft_ms: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +380,7 @@ class VoiceAgent:
             turn_id=turn_id or str(uuid.uuid4()),
             live=live,
             relay=relay,
+            started_at=time.perf_counter(),
         )
         turn.base_len = len(live.history)
         live.history.append({"role": "user", "content": prompt})
@@ -551,7 +557,7 @@ class VoiceAgent:
                 )
                 if _is_tool_use_failure(exc) and await self._recover_without_tools(turn):
                     return
-                await self._send_fallback(turn)
+                await self._send_fallback(turn, self._fallback_for(exc))
                 return
 
             if tool_calls and offer_tools:
@@ -569,11 +575,19 @@ class VoiceAgent:
 
             final_spoken = await self._speak_final(turn, content)
             if not final_spoken:
-                await self._send_fallback(turn)
+                fallback = (
+                    FALLBACK_TOOL_MESSAGE if self._has_failed_tool(turn) else FALLBACK_MESSAGE
+                )
+                await self._send_fallback(turn, fallback)
                 return
 
             self._commit_turn(turn, assistant_final=final_spoken)
             return
+
+    def _fallback_for(self, exc: BaseException) -> str:
+        if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
+            return FALLBACK_TIMEOUT_MESSAGE
+        return FALLBACK_MESSAGE
 
     async def _recover_without_tools(self, turn: ActiveTurn) -> bool:
         """Retry a completion with tool_choice="none" after a provider tool-use error."""
@@ -616,6 +630,8 @@ class VoiceAgent:
             status = result.get("status")
             if service_name and status and "latency_ms" in result:
                 clauses.append(f"{service_name} is {status}")
+            elif result.get("service_name") and "rolled_back" in result:
+                clauses.append(f"{result['service_name']} is {status}")
             elif result.get("id") and result.get("severity"):
                 clauses.append(f"{result['id']} is {result.get('status') or 'open'}")
             elif result.get("provider_message_sid"):
@@ -638,11 +654,19 @@ class VoiceAgent:
         iterator: AsyncIterator[LLMStreamItem] | None = None
         content_parts: list[str] = []
         pending: dict[int, dict[str, str]] = {}
+        first_item = True
 
         try:
             iterator = self.llm.stream(messages, tools, tool_choice=tool_choice)
             async with asyncio.timeout(self.guardrails.llm_timeout_seconds):
                 async for item in iterator:
+                    if first_item:
+                        first_item = False
+                        if turn.llm_ttft_ms is None:
+                            turn.llm_ttft_ms = max(
+                                0,
+                                int(round((time.perf_counter() - turn.started_at) * 1000)),
+                            )
                     if isinstance(item, LLMTextDelta):
                         if item.content:
                             content_parts.append(item.content)
@@ -756,6 +780,7 @@ class VoiceAgent:
         runtime: ToolRuntime,
     ) -> ToolEnvelope:
         arguments = _arguments_object(tool_call.arguments)
+        started = time.perf_counter()
         await self.state.broadcast(
             "tool.started",
             ToolStartedData(
@@ -778,6 +803,7 @@ class VoiceAgent:
         else:
             turn.tool_call_count += 1
             envelope = await dispatch_tool(tool_call.name, tool_call.arguments, runtime)
+        duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
 
         await self.state.broadcast(
             "tool.completed",
@@ -789,6 +815,7 @@ class VoiceAgent:
                 ok=envelope.ok,
                 result=envelope.result,
                 error=envelope.error,
+                duration_ms=duration_ms,
             ),
         )
         return envelope
@@ -821,6 +848,7 @@ class VoiceAgent:
                 text=sentence,
                 final=last,
                 interrupted=False,
+                llm_ttft_ms=turn.llm_ttft_ms,
             ),
         )
 
@@ -849,11 +877,24 @@ class VoiceAgent:
             )
         return " ".join(selected)
 
-    async def _send_fallback(self, turn: ActiveTurn) -> None:
+    @staticmethod
+    def _has_failed_tool(turn: ActiveTurn) -> bool:
+        for message in turn.working_messages:
+            if message.get("role") != "tool":
+                continue
+            try:
+                envelope = json.loads(message.get("content") or "{}")
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if isinstance(envelope, dict) and envelope.get("ok") is False:
+                return True
+        return False
+
+    async def _send_fallback(self, turn: ActiveTurn, message: str = FALLBACK_MESSAGE) -> None:
         if turn.last_sent or turn.finished:
             return
-        await self._emit_agent_sentence(turn, FALLBACK_MESSAGE, last=True)
-        self._commit_turn(turn, assistant_final=FALLBACK_MESSAGE)
+        await self._emit_agent_sentence(turn, message, last=True)
+        self._commit_turn(turn, assistant_final=message)
 
     def _commit_turn(
         self,
@@ -904,6 +945,15 @@ class VoiceAgent:
         caller_number = live.caller_number or "unknown"
         service_names = ", ".join(KNOWN_SERVICE_NAMES)
         caller_memory = _format_caller_memory(live.caller_memory)
+        services = await self.state.list_services()
+        if services:
+            services_text = "\n".join(
+                f"{service.service_name} | {service.status} | {service.version} | "
+                f"{service.latency_ms} ms | {service.error_rate * 100:.1f}% errors"
+                for service in services
+            )
+        else:
+            services_text = "None."
 
         return f"""You are SignalRoom, a calm voice incident and operations commander on a live phone call.
 
@@ -921,9 +971,10 @@ TOOL ARGUMENT FORMAT (stored as text, not read by TTS):
 - Keep the TTS rules above for the spoken reply only. Spoken replies must not use raw symbols or digits that are hard to hear.
 
 TOOL RULES:
-- Use run_service_diagnostic for service health. Never invent status, latency, error rate, or deploy details.
+- Use run_service_diagnostic for live service health. Never invent status, latency, error rate, or deploy details.
 - Use exact lowercase service names from this list: {service_names}. If a name is not recognized, say so briefly and offer a known service.
 - Use create_or_update_incident to open or update the service's active incident. Use only incident IDs returned by tools or shown under Active incidents.
+- Use rollback_service only for a faulted service. First call it with confirmed=false, then tell the caller to press 1 to confirm or 2 to cancel, or ask for spoken approval. Only call rollback_service with confirmed=true after the caller approves. After a rollback, tell the caller the service is healthy again.
 - Use send_sms_summary only with an existing incident ID and a plain-text message. The caller number for SMS is {caller_number}. Use it when the caller says "text me" or "send me a summary". If it is unknown, ask for an E.164 number. When an incident has a github_issue_url, include that exact link in the SMS message text. Never speak a URL aloud.
 - If a tool fails, explain the failure in one short sentence and do not retry the same failing call in a loop.
 - If CALLER MEMORY shows open incidents for a returning caller, greet them as returning and mention their open incident first.
@@ -934,6 +985,8 @@ Call direction: {live.direction}
 Caller number for SMS: {caller_number}
 Current UTC time: {iso_z(utcnow())}
 {caller_memory}
+Live service states:
+{services_text}
 Active and recent incidents:
 {incidents_text}
 """
