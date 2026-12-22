@@ -63,7 +63,7 @@ export interface CallRecord {
 export interface HealthResponse {
   status: string;
   twilio_mock_mode: boolean;
-  llm_model: string;
+  service: string;
 }
 
 export interface ToolError {

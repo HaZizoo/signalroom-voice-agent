@@ -24,7 +24,7 @@ export function Header({ connection, mockMode, dialInNumber }: HeaderProps) {
           </div>
         </div>
 
-        <div className="ml-auto flex flex-wrap items-center gap-2 text-xs">
+        <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2 text-xs">
           <span
             className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium ${
               connected
@@ -52,9 +52,9 @@ export function Header({ connection, mockMode, dialInNumber }: HeaderProps) {
             {mockMode === null ? 'MODE …' : mockMode ? 'MOCK' : 'LIVE TWILIO'}
           </span>
 
-          <span className="inline-flex items-center gap-2 rounded-full border border-slate-700 bg-slate-900 px-3 py-1 text-slate-400">
-            <span className="uppercase tracking-wide">Dial-in</span>
-            <span className="font-mono text-slate-100">{dialInNumber}</span>
+          <span className="inline-flex min-w-0 max-w-full items-center gap-2 rounded-full border border-slate-700 bg-slate-900 px-3 py-1 text-slate-400">
+            <span className="shrink-0 uppercase tracking-wide">Dial-in</span>
+            <span className="break-all font-mono text-slate-100">{dialInNumber}</span>
           </span>
         </div>
       </div>

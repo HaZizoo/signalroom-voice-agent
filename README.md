@@ -1,36 +1,74 @@
 # SignalRoom
 
-SignalRoom is a hands-free Voice AI Incident and Ops Commander. Call it on the phone. It checks service health, opens or updates incidents, and sends SMS updates while a live dashboard shows everything in real time.
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![Live Dashboard](https://img.shields.io/badge/Live_Dashboard-signalroom--voice--agent.vercel.app-0ea5e9)](https://signalroom-voice-agent.vercel.app)
+
+**Autonomous Voice AI Incident Commander powered by Twilio ConversationRelay, Deepgram Flux, ElevenLabs v4 Turbo, and Groq.**
+
+SignalRoom answers and places real phone calls, diagnoses production incidents out loud, opens and updates GitHub issues, and confirms service rollbacks by keypad. Every call, transcript line, tool call, SMS, and incident appears live in the Ops Commander dashboard: **[signalroom-voice-agent.vercel.app](https://signalroom-voice-agent.vercel.app)**.
 
 ## Architecture
 
+```mermaid
+flowchart LR
+    Engineer["On-Call Engineer<br/>PSTN Phone / SMS"]
+    Relay["Twilio ConversationRelay<br/>Deepgram Flux STT · ElevenLabs v4 Turbo TTS · DTMF"]
+    Backend["FastAPI Backend<br/>Groq LLM Tool Loop · Silence Timer<br/>Reconnect Manager · Signature Validator"]
+    SQLite[("SQLite Persistence<br/>Caller Memory + Service Fault Registry")]
+    GitHub["GitHub REST API<br/>Live Issues / Comments / Auto-Close"]
+    Dashboard["React Ops Commander Dashboard<br/>wss:// live telemetry"]
+
+    Engineer <-->|"voice + SMS"| Relay
+    Relay <-->|"wss:// /ws/voice"| Backend
+    Backend <--> SQLite
+    Backend <-->|"issues, comments, close"| GitHub
+    Backend <-->|"live events + controls"| Dashboard
 ```
-Twilio ConversationRelay  ->  FastAPI (voice WebSocket /ws/voice)
-                                   |
-                                   v
-                            LLM + Tools (diagnostics, incident board, SMS)
-                                   |
-                  +----------------+----------------+
-                  v                                 v
-            Twilio SMS / calls              React Dashboard
-                                     (WebSocket /ws/dashboard)
-```
 
-- **Twilio ConversationRelay** sends caller speech to `/ws/voice` and reads replies back.
-- **FastAPI** runs the voice agent loop, guardrails, and mock or live Twilio gateways.
-- **LLM + Tools** checks service health, records incidents, and sends SMS messages.
-- **React Dashboard** (`frontend/`) loads state from `/api/incidents` and `/api/calls`, then listens on `/ws/dashboard` for live events.
+## Key Innovations & Voice-First Engineering
 
-## Local run
+- **Proactive Chaos Switch alerting**: Trigger a live outage and SignalRoom queues an alert call to the on-call engineer before users report the problem.
+- **DTMF `1` / `2` rollback guardrails**: The agent asks before every rollback. Press `1` to confirm or `2` to cancel; spoken approval also works.
+- **Deepgram Flux + ElevenLabs v4 Turbo tuning**: End-of-turn threshold, speech timeout, interruption sensitivity, backchannel filtering, and speech hints are tuned in TwiML, with a valid `v4_turbo` voice and no speed suffix.
+- **Persistent E.164 caller memory**: SQLite remembers prior calls and incidents for each number, so returning callers get context and a `Returning caller` badge.
+- **Warm human handoff**: `escalate_to_human` stores the reason and summary, shows an amber `ESCALATED` badge on the Active Call card and transcript tool card, comments on the linked GitHub issue, and adds the optional handoff number.
+- **Two-way SMS `RESOLVE` / `STATUS`**: Reply by text to check open incidents or resolve one. Resolving restores the service and auto-closes the linked GitHub issue.
+- **Live TTFT and tool latency telemetry**: LLM replies show time to first token in the transcript, and every tool card shows its duration.
+- **Resilient real-time transport**: The backend validates Twilio's `X-Twilio-Signature` on `/twiml`, form `/sms/inbound`, and `/ws/voice`. WebSocket reconnects restore conversation history and any pending rollback.
 
-### 1. Backend (repository root)
+## 30-Second Judge Testing Guide
+
+### Test on the live dashboard
+
+In mock mode (`TWILIO_MOCK_MODE=true`, no Twilio credentials needed), outbound calls and SMS are simulated end-to-end.
+
+1. Open **[signalroom-voice-agent.vercel.app](https://signalroom-voice-agent.vercel.app)** and check that the header shows **Connected**.
+2. Enter your E.164 phone number in **Call Me Now**. Chaos Switch and the SMS simulator use the same number.
+3. In **Chaos Switch**, pick `payments-worker`, `checkout-api`, or `auth-gateway`, then click **Trigger Live Outage**. A proactive call is queued. In live mode, Twilio calls the number you entered.
+4. Watch **Live Transcript & Tool Activity** for caller and agent turns, tool cards, and TTFT timings.
+5. In **Incident Board**, open the `GitHub #...` link when GitHub sync is configured. The issue is created, updated with comments, and auto-closed on resolve.
+6. In mock mode, use **SMS Log** to click `STATUS` or `RESOLVE` (or type `RESOLVE INC-001`). In live mode, text `STATUS` or `RESOLVE` to the Twilio number; the simulator panel appears only in mock mode. The incident closes and the faulted service returns to healthy.
+
+### Dial in by PSTN (live Twilio mode)
+
+Call the number shown under **Dial-in** in the dashboard header (`VITE_DIAL_IN_NUMBER`). Tell the agent which service is failing. It checks health, opens or updates the incident, sends an SMS summary, and asks you to press `1` to confirm a rollback or `2` to cancel. Press `2` to test the guardrail; press `1` to restore the service.
+
+## Screenshots
+
+![SignalRoom Ops Commander dashboard overview](docs/screenshots/dashboard-overview.png)
+
+![GitHub issue sync shown in the SignalRoom incident board](docs/screenshots/github-issue-sync.png)
+
+## Local Setup
+
+### Backend
 
 ```bash
 python -m venv .venv
+# Linux or macOS:
+source .venv/bin/activate
 # Windows (Git Bash):
-source .venv/Scripts/activate
-# macOS or Linux:
-# source .venv/bin/activate
+# source .venv/Scripts/activate
 
 pip install -r requirements.txt
 cp .env.example .env
@@ -40,7 +78,7 @@ cp .env.example .env
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
-### 2. Frontend (second terminal)
+### Frontend
 
 ```bash
 cd frontend
@@ -51,64 +89,44 @@ npm run dev
 
 Open `http://127.0.0.1:5173`.
 
-### 3. Voice CLI (no phone needed)
-
-```bash
-python scripts/simulate_call.py
-```
-
-The CLI connects to `ws://localhost:8000/ws/voice`. Type a prompt to talk to the agent. Use `/interrupt` to test barge-in and `/quit` to exit.
-
-## Environment variables
-
-### Backend
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `OPENAI_API_KEY` | (required) | API key for the OpenAI-compatible LLM. |
-| `LLM_BASE_URL` | (required) | Base URL of the OpenAI-compatible API. |
-| `LLM_MODEL` | (required) | Model name. |
-| `PUBLIC_DOMAIN` | (required) | Public host for TwiML. Must be reachable by Twilio. |
-| `TWILIO_MOCK_MODE` | `true` | `true` simulates calls and SMS locally. `false` uses real Twilio. |
-| `TWILIO_ACCOUNT_SID` | empty | Required when `TWILIO_MOCK_MODE=false`. |
-| `TWILIO_AUTH_TOKEN` | empty | Required when `TWILIO_MOCK_MODE=false`. |
-| `TWILIO_PHONE_NUMBER` | empty | E.164 number. Required when `TWILIO_MOCK_MODE=false`. |
-| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated browser origins allowed to call the API. |
-| `GITHUB_TOKEN` | empty | Optional GitHub token for incident issue sync. |
-| `GITHUB_REPO` | empty | Optional GitHub repository in `owner/repo` format for incident issue sync. |
-
-### Frontend
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `VITE_API_BASE_URL` | `http://localhost:8000` | Backend origin. The dashboard WebSocket URL is derived from it. It uses `wss://` when the origin starts with `https://`. |
-| `VITE_DIAL_IN_NUMBER` | `Not configured` | Number shown in the header as the dial-in line. |
-
-## Deployment
-
-### Backend on Render or Railway
-
-1. Create a new Web Service from this repository.
-2. Set the build command to `pip install -r requirements.txt`.
-3. Set the start command to `python -m uvicorn app.main:app --host 0.0.0.0 --port $PORT`. On Render, use `$PORT`. On Railway, the platform sets `PORT` too.
-4. Add the backend environment variables from the table above.
-5. Set `CORS_ORIGINS` to your Vercel URL, for example `https://signalroom.vercel.app`.
-6. Set `PUBLIC_DOMAIN` to your backend host without a scheme, for example `signalroom-api.onrender.com`. Twilio uses this host for `wss://<host>/ws/voice`.
-7. Set `TWILIO_MOCK_MODE=false` only after you add real Twilio credentials.
-
-### Frontend on Vercel
-
-1. Import the repository in Vercel.
-2. Set the root directory to `frontend`.
-3. Use the Vite preset. Build command: `npm run build`. Output directory: `dist`.
-4. Set `VITE_API_BASE_URL` to your backend `https://` URL, for example `https://signalroom-api.onrender.com`.
-5. Optionally set `VITE_DIAL_IN_NUMBER`.
-
-When `VITE_API_BASE_URL` starts with `https://`, the dashboard opens `wss://<backend-host>/ws/dashboard` automatically.
-
-## Tests and checks
+### Tests and build
 
 ```bash
 python -m pytest -q
 cd frontend && npm run build
 ```
+
+### Environment variables
+
+Full defaults and examples are in [`.env.example`](.env.example).
+
+**Backend**
+
+| Variable | Default / example | Purpose |
+| --- | --- | --- |
+| `OPENAI_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | required | OpenAI-compatible LLM. Use Groq for production. |
+| `PUBLIC_DOMAIN` | required | Public host used to build `wss://<host>/ws/voice` in TwiML. |
+| `PUBLIC_BASE_URL` | empty (`https://{PUBLIC_DOMAIN}`) | Public HTTPS origin used to rebuild signed Twilio request URLs. |
+| `TWILIO_MOCK_MODE` | `true` | `true` simulates calls and SMS. `false` sends real Twilio traffic. |
+| `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_PHONE_NUMBER` | empty | Required when `TWILIO_MOCK_MODE=false`. |
+| `TWILIO_TRANSCRIPTION_PROVIDER`, `TWILIO_SPEECH_MODEL` | `Deepgram`, `flux` | Streaming STT provider and model. |
+| `TWILIO_EOT_THRESHOLD`, `TWILIO_SPEECH_TIMEOUT` | `0.8`, `3000` | End-of-turn confidence threshold and speech timeout in ms. |
+| `TWILIO_TTS_PROVIDER`, `TWILIO_TTS_VOICE` | `ElevenLabs`, `UgBBYS2sOqTuMpoF3BR0-v4_turbo` | ElevenLabs v4 Turbo voice. Never append a speed suffix. |
+| `TWILIO_INTERRUPT_SENSITIVITY`, `TWILIO_IGNORE_BACKCHANNEL`, `TWILIO_SPEECH_HINTS` | `medium`, `true`, service and domain hints | Barge-in sensitivity, backchannel filtering, and recognition hints. |
+| `TWILIO_VALIDATE_SIGNATURES` | `true` when live, `false` in mock | Validate `X-Twilio-Signature` on `/twiml`, form `/sms/inbound`, and `/ws/voice`. |
+| `ESCALATION_PHONE_NUMBER` | empty | Optional E.164 handoff number for `escalate_to_human`. |
+| `GITHUB_TOKEN`, `GITHUB_REPO` | empty | GitHub issue sync. `GITHUB_REPO` uses `owner/repo`. |
+| `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated browser origins allowed to call the API. |
+
+**Frontend** ([`frontend/.env.example`](frontend/.env.example))
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `VITE_API_BASE_URL` | `http://localhost:8000` | Backend origin. `https://` switches the dashboard socket to `wss://`. |
+| `VITE_DIAL_IN_NUMBER` | `Not configured` | Dial-in number shown in the header. |
+
+### Keep-alive
+
+`.github/workflows/keep-alive.yml` calls `GET /health` every 10 minutes on the default branch to keep the Render free-tier backend warm during judging. It uses `https://signalroom-voice-agent.onrender.com/health` by default. Set the repository variable `SIGNALROOM_HEALTH_URL` to override the URL.
+
+MIT licensed. See [LICENSE](LICENSE).

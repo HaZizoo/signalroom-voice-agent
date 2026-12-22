@@ -146,7 +146,7 @@ class OutboundCallRequest(StrictInput):
 class HealthResponse(StrictOutput):
     status: Literal["ok"]
     twilio_mock_mode: bool
-    llm_model: str
+    service: Literal["signalroom"]
 
 class ErrorDetail(StrictOutput):
     code: str

@@ -106,8 +106,8 @@ export function TriggerCallPanel({
   return (
     <div className="flex shrink-0 flex-col gap-4">
       <section className="shrink-0 rounded-xl border border-slate-800 bg-slate-900/60 p-4 shadow-lg shadow-black/20">
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="min-w-0 text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
             Call Me Now
           </h2>
           <span className="rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
@@ -154,11 +154,11 @@ export function TriggerCallPanel({
       </section>
 
       <section className="flex shrink-0 flex-col rounded-xl border border-slate-800 bg-slate-900/60 p-4 shadow-lg shadow-black/20">
-        <div className="mb-3 flex items-center justify-between">
-          <h2 className="text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="min-w-0 text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
             Active Call
           </h2>
-          <div className="flex flex-wrap items-center justify-end gap-1.5">
+          <div className="flex min-w-0 flex-wrap items-center justify-end gap-1.5">
             {avgTtftMs !== null && (
               <span className="rounded-full border border-sky-400/40 bg-sky-400/10 px-2 py-0.5 font-mono text-[10px] text-sky-200">
                 AVG TTFT {avgTtftMs} ms
@@ -199,7 +199,9 @@ export function TriggerCallPanel({
         )}
 
         {activeCall === null ? (
-          <p className="text-xs text-slate-500">No call yet. Start one with Call Me Now.</p>
+          <p className="text-xs text-slate-500">
+            No call yet. Trigger a Live Outage or click Call Me Now.
+          </p>
         ) : (
           <div className="space-y-3 text-xs">
             <div className="rounded-lg border border-slate-800 bg-slate-950/70 p-3">

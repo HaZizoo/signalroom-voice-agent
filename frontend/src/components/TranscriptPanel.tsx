@@ -133,11 +133,11 @@ export function TranscriptPanel({ entries }: TranscriptPanelProps) {
 
   return (
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60 shadow-lg shadow-black/20">
-      <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-        <h2 className="text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
+        <h2 className="min-w-0 text-xs font-semibold uppercase tracking-[0.12em] text-slate-200 sm:text-sm sm:tracking-[0.14em]">
           Live Transcript &amp; Tool Activity
         </h2>
-        <span className="rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+        <span className="shrink-0 rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
           {entries.length} events
         </span>
       </div>
@@ -167,7 +167,7 @@ export function TranscriptPanel({ entries }: TranscriptPanelProps) {
                       : 'border-emerald-500/25 bg-emerald-500/5'
                 }`}
               >
-                <div className="mb-1 flex items-center gap-2 text-[10px] uppercase tracking-[0.14em]">
+                <div className="mb-1 flex flex-wrap items-center gap-2 text-[10px] uppercase tracking-[0.14em]">
                   <span
                     className={
                       interrupted

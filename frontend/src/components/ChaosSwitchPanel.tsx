@@ -80,8 +80,8 @@ export function ChaosSwitchPanel({ apiBaseUrl, services, phone }: ChaosSwitchPan
 
   return (
     <section className="shrink-0 rounded-xl border border-rose-500/30 bg-slate-900/60 p-4 shadow-lg shadow-black/20">
-      <div className="mb-3 flex items-center justify-between">
-        <h2 className="text-sm font-semibold uppercase tracking-[0.14em] text-rose-200">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <h2 className="min-w-0 text-sm font-semibold uppercase tracking-[0.14em] text-rose-200">
           Chaos Switch
         </h2>
         <span className="rounded border border-rose-500/40 px-1.5 py-0.5 font-mono text-[10px] text-rose-300">

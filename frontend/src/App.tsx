@@ -191,7 +191,7 @@ export default function App() {
       )}
 
       <main className="mx-auto grid max-w-[1600px] grid-cols-1 gap-4 px-4 py-4 sm:px-6 lg:h-[calc(100vh-4.5rem)] lg:grid-cols-12 lg:overflow-hidden">
-        <div className="flex min-h-0 flex-col gap-4 lg:col-span-3 lg:overflow-y-auto lg:pr-1">
+        <div className="flex min-h-0 min-w-0 flex-col gap-4 lg:col-span-3 lg:overflow-y-auto lg:pr-1">
           <ChaosSwitchPanel apiBaseUrl={API_BASE_URL} services={services} phone={phone} />
           <TriggerCallPanel
             apiBaseUrl={API_BASE_URL}
@@ -203,16 +203,17 @@ export default function App() {
           />
         </div>
 
-        <div className="flex min-h-0 flex-col lg:col-span-6">
+        <div className="flex min-h-0 min-w-0 flex-col lg:col-span-6">
           <TranscriptPanel entries={transcript} />
         </div>
 
-        <div className="flex min-h-0 flex-col gap-4 lg:col-span-3 lg:overflow-y-auto lg:pr-1">
+        <div className="flex min-h-0 min-w-0 flex-col gap-4 lg:col-span-3 lg:overflow-y-auto lg:pr-1">
           <IncidentPanel
             incidents={incidents}
             smsLog={smsLog}
             apiBaseUrl={API_BASE_URL}
             mockMode={mockMode === true}
+            phone={phone}
           />
         </div>
       </main>

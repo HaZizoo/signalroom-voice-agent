@@ -29,7 +29,7 @@ def test_health_and_localhost_cors(client_factory):
         assert response.json() == {
             "status": "ok",
             "twilio_mock_mode": True,
-            "llm_model": "test-model",
+            "service": "signalroom",
         }
 
         preflight = client.options(

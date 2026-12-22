@@ -396,7 +396,7 @@ def create_app(
         return HealthResponse(
             status="ok",
             twilio_mock_mode=settings.twilio_mock_mode,
-            llm_model=settings.llm_model,
+            service="signalroom",
         )
 
     @app.post("/twiml")

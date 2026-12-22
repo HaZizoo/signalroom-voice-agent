@@ -14,6 +14,7 @@ interface IncidentPanelProps {
   smsLog: SmsLogEntry[];
   apiBaseUrl: string;
   mockMode: boolean;
+  phone: string;
 }
 
 function decodeXmlText(value: string): string {
@@ -25,12 +26,18 @@ function decodeXmlText(value: string): string {
     .trim();
 }
 
-export function IncidentPanel({ incidents, smsLog, apiBaseUrl, mockMode }: IncidentPanelProps) {
+export function IncidentPanel({
+  incidents,
+  smsLog,
+  apiBaseUrl,
+  mockMode,
+  phone,
+}: IncidentPanelProps) {
   const [replyBody, setReplyBody] = useState('');
   const [sendingReply, setSendingReply] = useState(false);
   const [replyError, setReplyError] = useState<string | null>(null);
   const [replyNotice, setReplyNotice] = useState<string | null>(null);
-  const fromNumber = smsLog[0]?.sms.to_number ?? '+15550100001';
+  const fromNumber = phone.trim() || '+15550100001';
 
   async function sendReply(body: string) {
     const text = body.trim();
@@ -69,11 +76,11 @@ export function IncidentPanel({ incidents, smsLog, apiBaseUrl, mockMode }: Incid
   return (
     <div className="flex shrink-0 flex-col gap-4">
       <section className="flex shrink-0 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60 shadow-lg shadow-black/20">
-        <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-          <h2 className="text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
+          <h2 className="min-w-0 text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
             Incident Board
           </h2>
-          <span className="rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+          <span className="shrink-0 rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
             {incidents.length} {incidents.length === 1 ? 'incident' : 'incidents'}
           </span>
         </div>
@@ -103,7 +110,7 @@ export function IncidentPanel({ incidents, smsLog, apiBaseUrl, mockMode }: Incid
                   </span>
                 </div>
 
-                <h3 className="mt-2 text-sm font-medium leading-snug text-slate-100">
+                <h3 className="mt-2 break-words text-sm font-medium leading-snug text-slate-100">
                   {incident.title}
                 </h3>
 
@@ -135,18 +142,18 @@ export function IncidentPanel({ incidents, smsLog, apiBaseUrl, mockMode }: Incid
       </section>
 
       <section className="flex shrink-0 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60 shadow-lg shadow-black/20">
-        <div className="flex items-center justify-between border-b border-slate-800 px-4 py-3">
-          <h2 className="text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 px-4 py-3">
+          <h2 className="min-w-0 text-sm font-semibold uppercase tracking-[0.14em] text-slate-200">
             SMS Log
           </h2>
-          <span className="rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+          <span className="shrink-0 rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
             {smsLog.length} sent
           </span>
         </div>
 
         {mockMode && (
           <div className="border-b border-slate-800 px-4 py-3">
-            <p className="mb-1.5 text-[10px] uppercase tracking-wide text-slate-500">
+            <p className="mb-1.5 break-all text-[10px] uppercase tracking-wide text-slate-500">
               Simulate SMS Reply from {fromNumber}
             </p>
             <form onSubmit={handleReplySubmit} className="flex gap-1.5">
@@ -161,12 +168,12 @@ export function IncidentPanel({ incidents, smsLog, apiBaseUrl, mockMode }: Incid
               <button
                 type="submit"
                 disabled={sendingReply || !replyBody.trim()}
-                className="rounded-lg bg-cyan-500 px-2.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400"
+                className="shrink-0 rounded-lg bg-cyan-500 px-2.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-cyan-400 disabled:cursor-not-allowed disabled:bg-slate-700 disabled:text-slate-400"
               >
                 {sendingReply ? '…' : 'Send'}
               </button>
             </form>
-            <div className="mt-1.5 flex gap-1.5">
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
               <button
                 type="button"
                 onClick={() => void sendReply('RESOLVE')}
