@@ -15,6 +15,8 @@ interface TriggerCallPanelProps {
   phone: string;
   onPhoneChange: (value: string) => void;
   avgTtftMs: number | null;
+  active: boolean;
+  onActionStart: () => void;
 }
 
 export function TriggerCallPanel({
@@ -24,6 +26,8 @@ export function TriggerCallPanel({
   phone,
   onPhoneChange,
   avgTtftMs,
+  active,
+  onActionStart,
 }: TriggerCallPanelProps) {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -34,6 +38,13 @@ export function TriggerCallPanel({
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
+
+  useEffect(() => {
+    if (!active) {
+      setError(null);
+      setNotice(null);
+    }
+  }, [active]);
 
   const activeCall =
     calls.find((call) => call.status === 'in_progress') ??
@@ -56,6 +67,7 @@ export function TriggerCallPanel({
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting) return;
+    onActionStart();
 
     const toNumber = phone.trim();
     setError(null);
@@ -138,7 +150,7 @@ export function TriggerCallPanel({
           </button>
         </form>
 
-        {error && (
+        {active && error && (
           <div
             role="alert"
             className="mt-3 rounded-lg border border-rose-500/50 bg-rose-500/10 px-3 py-2 text-xs leading-relaxed text-rose-200"
@@ -146,7 +158,7 @@ export function TriggerCallPanel({
             {error}
           </div>
         )}
-        {notice && !error && (
+        {active && notice && !error && (
           <div className="mt-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs leading-relaxed text-emerald-200">
             {notice}
           </div>

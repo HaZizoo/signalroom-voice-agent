@@ -51,30 +51,78 @@ _ARG_MODELS: dict[str, type[BaseModel]] = {
 }
 
 TOOL_DESCRIPTIONS: dict[str, str] = {
-    "run_service_diagnostic": (
-        "Get live health telemetry for one service from the fault registry: status, latency, "
-        "error rate, and recent deploy information. Use check_type to say what the caller asked "
-        "about; the result always includes all fields."
-    ),
+    "run_service_diagnostic": "Live status, latency, error rate, and deploy for one service.",
     "rollback_service": (
-        "Roll back a faulted service to its previous healthy version. Requires confirmation: "
-        "call first with confirmed=false, ask the caller to press 1 or say yes, then call again "
-        "with confirmed=true after approval. This restores the service, resolves the open "
-        "incident, and posts a GitHub update."
+        "Faulted services only. Call confirmed=false, ask caller to press 1 to confirm or 2 "
+        "to cancel, then call confirmed=true. Resolves the incident and updates GitHub."
     ),
     "create_or_update_incident": (
-        "Create a new active incident for a service, or update the service's existing "
-        "active incident. Upsert key is service_name."
+        "Open or update the active incident for a service (upsert by service_name)."
     ),
-    "send_sms_summary": (
-        "Send a plain-text SMS summary for an existing incident. Requires an incident_id "
-        "returned by create_or_update_incident or shown in system context."
-    ),
+    "send_sms_summary": "Plain-text SMS for an existing incident_id.",
     "escalate_to_human": (
-        "Hand off the call to a human engineer when the caller asks for a person, "
-        "expresses frustration, or hits a policy guardrail. Records a handoff brief, "
-        "notifies the dashboard, and comments on the linked GitHub issue. Never hangs up."
+        "Hand off to a human: records the brief, notifies the dashboard, comments on the "
+        "linked GitHub issue. Never hangs up."
     ),
+}
+
+# Compact parameter schemas keep the five tool definitions small in every request.
+# Pydantic models in _ARG_MODELS still enforce every constraint server-side.
+TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
+    "run_service_diagnostic": {
+        "type": "object",
+        "properties": {
+            "service_name": {"type": "string"},
+            "check_type": {
+                "type": "string",
+                "enum": ["health", "latency", "errors", "deploy", "all"],
+            },
+        },
+        "required": ["service_name", "check_type"],
+    },
+    "rollback_service": {
+        "type": "object",
+        "properties": {
+            "service_name": {"type": "string"},
+            "confirmed": {"type": "boolean", "default": False},
+        },
+        "required": ["service_name"],
+    },
+    "create_or_update_incident": {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string"},
+            "severity": {"type": "string", "enum": ["sev1", "sev2", "sev3", "sev4"]},
+            "service_name": {"type": "string"},
+            "summary": {"type": "string"},
+            "status": {
+                "type": "string",
+                "enum": ["open", "investigating", "identified", "monitoring", "resolved"],
+            },
+        },
+        "required": ["title", "severity", "service_name", "summary", "status"],
+    },
+    "send_sms_summary": {
+        "type": "object",
+        "properties": {
+            "to_number": {"type": "string", "description": "E.164"},
+            "incident_id": {"type": "string", "description": "e.g. INC-001"},
+            "message": {
+                "type": "string",
+                "description": "Plain text; include github_issue_url when present",
+            },
+        },
+        "required": ["to_number", "incident_id", "message"],
+    },
+    "escalate_to_human": {
+        "type": "object",
+        "properties": {
+            "reason": {"type": "string"},
+            "incident_id": {"type": "string", "description": "Optional, e.g. INC-001"},
+            "summary": {"type": "string"},
+        },
+        "required": ["reason"],
+    },
 }
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -83,7 +131,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": name,
             "description": TOOL_DESCRIPTIONS[name],
-            "parameters": _ARG_MODELS[name].model_json_schema(),
+            "parameters": TOOL_PARAMETERS[name],
         },
     }
     for name in TOOL_NAMES

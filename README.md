@@ -105,6 +105,7 @@ Full defaults and examples are in [`.env.example`](.env.example).
 | Variable | Default / example | Purpose |
 | --- | --- | --- |
 | `OPENAI_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` | required | OpenAI-compatible LLM. Use Groq for production. |
+| `LLM_FALLBACK_MODEL` | empty | Optional model for one immediate retry when a 429 rate limit hits. |
 | `PUBLIC_DOMAIN` | required | Public host used to build `wss://<host>/ws/voice` in TwiML. |
 | `PUBLIC_BASE_URL` | empty (`https://{PUBLIC_DOMAIN}`) | Public HTTPS origin used to rebuild signed Twilio request URLs. |
 | `TWILIO_MOCK_MODE` | `true` | `true` simulates calls and SMS. `false` sends real Twilio traffic. |

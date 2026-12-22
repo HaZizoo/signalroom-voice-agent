@@ -14,7 +14,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
-from openai import AsyncOpenAI, BadRequestError
+from openai import AsyncOpenAI, BadRequestError, RateLimitError
 
 from app.config import GuardrailSettings, Settings
 from app.db import CallerMemory
@@ -44,6 +44,24 @@ from app.tools import (
 from app.twilio_client import RelaySink
 
 logger = logging.getLogger(__name__)
+
+# Voice replies are short. Small max_tokens caps Groq TPM reservation per request.
+TOOL_ROUND_MAX_TOKENS = 256
+FINAL_SUMMARY_MAX_TOKENS = 120
+SHORT_RATE_LIMIT_WAIT_SECONDS = 1.0
+
+TOOL_FREE_SYSTEM_PROMPT = (
+    "You are SignalRoom on a live phone call. Tool calls are disabled for this reply. "
+    "Do not call any tools. Using the completed tool results, give one short plain-spoken "
+    "English sentence (20 words or fewer). No markdown, lists, URLs, emojis, or raw symbols. "
+    "Say API as A P I, SMS as S M S, SEV1 as severity one, INC-001 as incident one, "
+    "ms as milliseconds, % as percent."
+)
+_RETRY_AFTER_RE = re.compile(
+    r"(?:try again|retry) in\s+([0-9]+(?:\.[0-9]+)?)\s*"
+    r"(ms|milliseconds?|s|sec(?:onds?)?|m|min(?:utes?)?)?",
+    re.IGNORECASE,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -75,6 +93,8 @@ class LLMClient(Protocol):
         tools: list[dict[str, Any]] | None = None,
         *,
         tool_choice: str | None = None,
+        max_tokens: int | None = None,
+        model: str | None = None,
     ) -> AsyncIterator[LLMStreamItem]: ...
 
 
@@ -82,6 +102,8 @@ class OpenAILLMClient:
     """Thin async streaming adapter around any OpenAI-compatible chat endpoint."""
 
     def __init__(self, settings: Settings, guardrails: GuardrailSettings) -> None:
+        # The SDK must not stall a live voice call with hidden exponential backoff.
+        # VoiceAgent handles the single fallback or short-wait retry itself.
         self._client = AsyncOpenAI(
             api_key=settings.openai_api_key.get_secret_value(),
             base_url=settings.llm_base_url,
@@ -89,6 +111,8 @@ class OpenAILLMClient:
             max_retries=0,
         )
         self.model = settings.llm_model
+        fallback = (settings.llm_fallback_model or "").strip()
+        self.fallback_model = fallback if fallback and fallback != self.model else ""
 
     async def stream(
         self,
@@ -96,12 +120,16 @@ class OpenAILLMClient:
         tools: list[dict[str, Any]] | None = None,
         *,
         tool_choice: str | None = None,
+        max_tokens: int | None = None,
+        model: str | None = None,
     ) -> AsyncIterator[LLMStreamItem]:
         kwargs: dict[str, Any] = {
-            "model": self.model,
+            "model": model or self.model,
             "messages": messages,
             "stream": True,
         }
+        if max_tokens is not None:
+            kwargs["max_tokens"] = max_tokens
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = tool_choice or "auto"
@@ -334,6 +362,7 @@ class ActiveTurn:
     interrupt_utterance: str | None = None
     inflight_tool: asyncio.Task[Any] | None = None
     tool_call_count: int = 0
+    last_llm_ttft_ms: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -349,11 +378,24 @@ class VoiceAgent:
         gateway: Any,
         llm: LLMClient,
         guardrails: GuardrailSettings,
+        fallback_model: str | None = None,
     ) -> None:
         self.state = state
         self.gateway = gateway
         self.llm = llm
         self.guardrails = guardrails
+        self._configured_fallback_model = (
+            fallback_model or getattr(llm, "fallback_model", "") or ""
+        ).strip()
+
+    def _fallback_model(self) -> str:
+        fallback = self._configured_fallback_model
+        if not fallback:
+            return ""
+        primary = getattr(self.llm, "model", None)
+        if isinstance(primary, str) and fallback == primary.strip():
+            return ""
+        return fallback
 
     # ----- turn lifecycle ----------------------------------------------------
 
@@ -561,6 +603,9 @@ class VoiceAgent:
                 await self._send_fallback(turn, self._fallback_for(exc))
                 return
 
+            if ttft_ms is not None:
+                turn.last_llm_ttft_ms = ttft_ms
+
             if tool_calls and offer_tools:
                 tool_rounds += 1
                 await self._execute_tool_round(turn, tool_calls, runtime)
@@ -591,7 +636,9 @@ class VoiceAgent:
         return FALLBACK_MESSAGE
 
     @staticmethod
-    def _log_llm_failure(stage: str, turn: ActiveTurn, exc: BaseException) -> None:
+    def _log_llm_failure(
+        stage: str, turn: ActiveTurn, exc: BaseException, *, exc_info: bool = True
+    ) -> None:
         status_code = getattr(exc, "status_code", None)
         if status_code is None:
             response = getattr(exc, "response", None)
@@ -604,7 +651,7 @@ class VoiceAgent:
             status_code if status_code is not None else "none",
             getattr(exc, "code", None) or "none",
             str(exc) or repr(exc),
-            exc_info=True,
+            exc_info=exc_info,
         )
 
     async def _recover_without_tools(self, turn: ActiveTurn) -> bool:
@@ -614,6 +661,8 @@ class VoiceAgent:
         ttft_ms: int | None = None
         try:
             content, _, ttft_ms = await self._collect_completion(turn, offer_tools=False)
+            if ttft_ms is not None:
+                turn.last_llm_ttft_ms = ttft_ms
         except Exception as exc:
             self._log_llm_failure("tool_free_retry", turn, exc)
         if content.strip():
@@ -629,15 +678,17 @@ class VoiceAgent:
         summary = self._tool_result_summary(turn)
         if not summary:
             return False
-        final_spoken = await self._speak_final(turn, summary, llm_ttft_ms=None)
+        final_spoken = await self._speak_final(
+            turn, summary, llm_ttft_ms=turn.last_llm_ttft_ms
+        )
         if not final_spoken:
             return False
         self._commit_turn(turn, assistant_final=final_spoken)
         return True
 
     @staticmethod
-    def _tool_result_summary(turn: ActiveTurn) -> str:
-        """Build one short deterministic spoken sentence from completed tool results."""
+    def _tool_outcomes(turn: ActiveTurn) -> list[tuple[str | None, dict[str, Any]]]:
+        """Return (tool name, parsed envelope) pairs for completed tool messages."""
 
         tool_names: dict[str, str] = {}
         for message in turn.working_messages:
@@ -653,7 +704,7 @@ class VoiceAgent:
                     if isinstance(name, str):
                         tool_names[call_id] = name
 
-        clauses: list[str] = []
+        outcomes: list[tuple[str | None, dict[str, Any]]] = []
         for message in turn.working_messages:
             if message.get("role") != "tool":
                 continue
@@ -661,25 +712,55 @@ class VoiceAgent:
                 envelope = json.loads(message.get("content") or "{}")
             except (TypeError, json.JSONDecodeError):
                 continue
-            if not isinstance(envelope, dict) or not envelope.get("ok"):
+            if not isinstance(envelope, dict):
                 continue
-            result = envelope.get("result")
-            if not isinstance(result, dict):
-                continue
-
             call_id = message.get("tool_call_id")
             name = tool_names.get(call_id) if isinstance(call_id, str) else None
-            service_name = result.get("service_name")
-            incident_id = result.get("id")
-            if name is None:
+            result = envelope.get("result")
+            if name is None and isinstance(result, dict):
                 if result.get("provider_message_sid"):
                     name = "send_sms_summary"
                 elif "rolled_back" in result:
                     name = "rollback_service"
-                elif incident_id and result.get("severity"):
+                elif result.get("id") and result.get("severity"):
                     name = "create_or_update_incident"
-                elif service_name and "latency_ms" in result:
+                elif result.get("service_name") and "latency_ms" in result:
                     name = "run_service_diagnostic"
+            outcomes.append((name, envelope))
+        return outcomes
+
+    @staticmethod
+    def _incident_was_opened(turn: ActiveTurn, result: dict[str, Any]) -> bool:
+        """Infer whether create_or_update_incident opened a new record this turn."""
+
+        incident_id = result.get("id")
+        created_at = result.get("created_at")
+        updated_at = result.get("updated_at")
+        if not isinstance(incident_id, str):
+            return False
+        if not isinstance(created_at, str) or created_at != updated_at:
+            return False
+        # Same-millisecond updates can match timestamps. A prior result for the same
+        # incident ID in this call means this result is an update.
+        marker = f'"id":"{incident_id}"'
+        for message in turn.live.history[: turn.base_len]:
+            if message.get("role") == "tool" and marker in str(message.get("content") or ""):
+                return False
+        return True
+
+    @classmethod
+    def _tool_result_summary(cls, turn: ActiveTurn) -> str:
+        """Build one short deterministic spoken sentence from completed tool results."""
+
+        clauses: list[str] = []
+        for name, envelope in cls._tool_outcomes(turn):
+            if not envelope.get("ok"):
+                continue
+            result = envelope.get("result")
+            if not isinstance(result, dict):
+                continue
+            service_name = result.get("service_name")
+            incident_id = result.get("id")
 
             if name == "escalate_to_human":
                 clauses.append("escalated the call to a human engineer")
@@ -690,6 +771,8 @@ class VoiceAgent:
                 if incident_id and result.get("severity"):
                     if result.get("status") == "resolved":
                         clauses.append(f"resolved {incident_id}")
+                    elif cls._incident_was_opened(turn, result):
+                        clauses.append(f"opened {incident_id}")
                     else:
                         clauses.append(f"updated {incident_id}")
             elif name == "send_sms_summary":
@@ -718,8 +801,125 @@ class VoiceAgent:
             body = ", ".join(unique[:-1]) + ", and " + unique[-1]
         return f"I {body}."
 
+    @classmethod
+    def _compact_tool_results(cls, turn: ActiveTurn) -> str:
+        """Summarize this turn's tool outcomes for a small tool-free LLM request."""
+
+        def clip(value: Any, limit: int) -> str:
+            text = "" if value is None else str(value).replace("\n", " ").strip()
+            return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
+
+        lines: list[str] = []
+        for name, envelope in cls._tool_outcomes(turn):
+            label = name or "tool"
+            result = envelope.get("result")
+            if envelope.get("ok") and isinstance(result, dict):
+                if name == "run_service_diagnostic":
+                    deploy = result.get("recent_deploy")
+                    version = deploy.get("version") if isinstance(deploy, dict) else None
+                    lines.append(
+                        f"{label}: {result.get('service_name')} status={result.get('status')} "
+                        f"latency_ms={result.get('latency_ms')} error_rate={result.get('error_rate')} "
+                        f"version={version}"
+                    )
+                elif name == "create_or_update_incident":
+                    action = "opened" if cls._incident_was_opened(turn, result) else "updated"
+                    line = (
+                        f"{label}: {action} {result.get('id')} status={result.get('status')} "
+                        f"severity={result.get('severity')} service={result.get('service_name')} "
+                        f"title={clip(result.get('title'), 80)} "
+                        f"summary={clip(result.get('summary'), 160)}"
+                    )
+                    if result.get("github_issue_url"):
+                        line += f" github_issue_url={result.get('github_issue_url')}"
+                    lines.append(line)
+                elif name == "send_sms_summary":
+                    lines.append(
+                        f"{label}: sent incident {result.get('incident_id')} "
+                        f"to {result.get('to_number')} status={result.get('status')}"
+                    )
+                elif name == "rollback_service":
+                    lines.append(
+                        f"{label}: {result.get('service_name')} rolled_back={result.get('rolled_back')} "
+                        f"status={result.get('status')} version={result.get('version')} "
+                        f"confirmation_required={result.get('confirmation_required')} "
+                        f"incident_id={result.get('incident_id')}"
+                    )
+                elif name == "escalate_to_human":
+                    lines.append(
+                        f"{label}: escalated incident={result.get('incident_id')} "
+                        f"reason={clip(result.get('reason'), 100)} "
+                        f"summary={clip(result.get('summary'), 160)}"
+                    )
+                else:
+                    lines.append(
+                        f"{label}: {clip(json.dumps(result, separators=(',', ':')), 240)}"
+                    )
+            else:
+                error = envelope.get("error")
+                if isinstance(error, dict):
+                    lines.append(
+                        f"{label}: error {error.get('code')}: {clip(error.get('message'), 120)}"
+                    )
+        return "\n".join(lines)[:1600]
+
     async def _collect_completion(
         self, turn: ActiveTurn, *, offer_tools: bool
+    ) -> tuple[str, list[_ToolCall], int | None]:
+        max_tokens = TOOL_ROUND_MAX_TOKENS if offer_tools else FINAL_SUMMARY_MAX_TOKENS
+        model: str | None = None
+        fallback_model = self._fallback_model()
+        fallback_used = False
+        short_wait_used = False
+
+        while True:
+            try:
+                return await self._stream_completion(
+                    turn,
+                    offer_tools=offer_tools,
+                    max_tokens=max_tokens,
+                    model=model,
+                )
+            except RateLimitError as exc:
+                self._log_llm_failure("completion", turn, exc, exc_info=False)
+                if fallback_model and not fallback_used:
+                    fallback_used = True
+                    model = fallback_model
+                    logger.warning(
+                        "Rate limited for turn %s; retrying this round immediately on fallback model %s",
+                        turn.turn_id,
+                        fallback_model,
+                    )
+                    continue
+                delay = _rate_limit_retry_after(exc)
+                if (
+                    not short_wait_used
+                    and delay is not None
+                    and delay <= SHORT_RATE_LIMIT_WAIT_SECONDS
+                ):
+                    short_wait_used = True
+                    logger.warning(
+                        "Rate limited for turn %s; waiting %.3fs once before retry",
+                        turn.turn_id,
+                        delay,
+                    )
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+                logger.warning(
+                    "Rate limited for turn %s; not waiting (retry_after=%s).",
+                    turn.turn_id,
+                    "none" if delay is None else f"{delay:.3f}s",
+                )
+                raise
+
+    async def _stream_completion(
+        self,
+        turn: ActiveTurn,
+        *,
+        offer_tools: bool,
+        max_tokens: int,
+        model: str | None,
     ) -> tuple[str, list[_ToolCall], int | None]:
         messages = await self._build_llm_messages(turn, tools_disabled=not offer_tools)
         tools = TOOL_SCHEMAS if offer_tools else None
@@ -732,7 +932,13 @@ class VoiceAgent:
         started = time.perf_counter()
 
         try:
-            iterator = self.llm.stream(messages, tools, tool_choice=tool_choice)
+            iterator = self.llm.stream(
+                messages,
+                tools,
+                tool_choice=tool_choice,
+                max_tokens=max_tokens,
+                model=model,
+            )
             async with asyncio.timeout(self.guardrails.llm_timeout_seconds):
                 async for item in iterator:
                     if first_item:
@@ -997,6 +1203,21 @@ class VoiceAgent:
     async def _build_llm_messages(
         self, turn: ActiveTurn, *, tools_disabled: bool = False
     ) -> list[dict[str, Any]]:
+        compact_results = self._compact_tool_results(turn) if tools_disabled else ""
+        if tools_disabled and compact_results:
+            # Final post-tool summary call: compact prompt + current request + digest,
+            # instead of replaying the full prompt and conversation history.
+            request_text = ""
+            if 0 <= turn.base_len < len(turn.live.history):
+                current = turn.live.history[turn.base_len]
+                if current.get("role") == "user":
+                    request_text = str(current.get("content") or "")
+            system_content = f"{TOOL_FREE_SYSTEM_PROMPT}\n\nCompleted tool results:\n{compact_results}"
+            return [
+                {"role": "system", "content": system_content},
+                {"role": "user", "content": request_text},
+            ]
+
         system_prompt = await self._build_system_prompt(turn.live)
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for message in turn.live.history[: turn.base_len + 1]:
@@ -1004,71 +1225,58 @@ class VoiceAgent:
         for message in turn.working_messages:
             messages.append(copy.deepcopy(message))
         if tools_disabled:
-            messages.append(
-                {
-                    "role": "system",
-                    "content": (
-                        "Tool calls are disabled for this reply. Do not call any tools. "
-                        "Give one short spoken summary of what you know or what the tools "
-                        "returned, in plain spoken English."
-                    ),
-                }
-            )
+            # Pre-tool recovery keeps caller memory and history; only tool calls are off.
+            messages.append({"role": "system", "content": TOOL_FREE_SYSTEM_PROMPT})
         return messages
 
     async def _build_system_prompt(self, live: LiveCall) -> str:
         incidents = await self.state.list_incidents()
-        lines: list[str] = []
-        if incidents:
-            for incident in incidents[:10]:
-                lines.append(
-                    f"{incident.id} | {incident.service_name} | {incident.severity} | "
-                    f"{incident.status} | {incident.title}"
-                )
+        lines = [
+            f"{incident.id} | {incident.service_name} | {incident.severity} | "
+            f"{incident.status} | {incident.title[:60]}"
+            for incident in incidents[:5]
+        ]
         incidents_text = "\n".join(lines) if lines else "None."
         caller_number = live.caller_number or "unknown"
         service_names = ", ".join(KNOWN_SERVICE_NAMES)
         caller_memory = _format_caller_memory(live.caller_memory)
         services = await self.state.list_services()
-        if services:
-            services_text = "\n".join(
-                f"{service.service_name} | {service.status} | {service.version} | "
-                f"{service.latency_ms} ms | {service.error_rate * 100:.1f}% errors"
-                for service in services
+        faulted_services = [service for service in services if service.status != "healthy"]
+        if faulted_services:
+            services_text = (
+                "\n".join(
+                    f"{service.service_name} | {service.status} | {service.version} | "
+                    f"{service.latency_ms} ms | {service.error_rate * 100:.1f}% errors"
+                    for service in faulted_services
+                )
+                + "\nAll other services are healthy."
             )
         else:
-            services_text = "None."
+            services_text = "All services are healthy."
 
         return f"""You are SignalRoom, a calm voice incident and operations commander on a live phone call.
 
 SPOKEN REPLY FORMAT (read by TTS):
-- Reply in at most two short sentences, ideally 20 words or fewer each.
-- If you use a tool, your final answer must be one sentence, because the server has already sent a short acknowledgment.
-- Return only plain spoken English. Never use markdown, asterisks, bullets, numbered lists, code blocks, URLs, or emojis.
-- Spell out acronyms and symbols that are hard for TTS to read: API as A P I, SMS as S M S, SEV1 as severity one, P95 as P ninety five, INC-001 as incident one, ms as milliseconds, % as percent.
-- When you need a tool, emit only the tool call with no spoken preamble. The server sends the acknowledgment before running it.
+- Max 2 short sentences (~20 words each). Final answer after a tool call is 1 sentence; the server already acknowledged.
+- Plain spoken English only: no markdown, lists, code, URLs, emojis, or raw symbols.
+- Say API as A P I, SMS as S M S, SEV1 as severity one, P95 as P ninety five, INC-001 as incident one, ms as milliseconds, % as percent.
+- To use a tool, emit only the tool call with no spoken preamble.
 
-TOOL ARGUMENT FORMAT (stored as text, not read by TTS):
-- In tool arguments, write compact engineering notation with digits and symbols, not spelled-out words. This applies to incident title and summary and to the SMS message.
-- Use forms like 3,120 ms, 81.2%, v5.2, INC-001, SEV2, and auth-api.
-- Never write numbers, units, versions, or IDs as words in tool arguments. For example, do not write "three thousand one hundred twenty milliseconds" or "eighty one point two percent".
-- Keep the TTS rules above for the spoken reply only. Spoken replies must not use raw symbols or digits that are hard to hear.
+TOOL ARGUMENT FORMAT (stored, not read aloud):
+- Use compact engineering notation in arguments: 3,120 ms, 81.2%, v5.2, INC-001, SEV2, auth-api. Never write numbers, units, versions, or IDs as words.
 
 TOOL RULES:
-- Use run_service_diagnostic for live service health. Never invent status, latency, error rate, or deploy details.
-- Use exact lowercase service names from this list: {service_names}. If a name is not recognized, say so briefly and offer a known service.
-- Use create_or_update_incident to open or update the service's active incident. Use only incident IDs returned by tools or shown under Active incidents.
-- Use rollback_service only for a faulted service. First call it with confirmed=false, then tell the caller to press 1 to confirm or 2 to cancel, or ask for spoken approval. Only call rollback_service with confirmed=true after the caller approves. After a rollback, tell the caller the service is healthy again.
-- Use send_sms_summary only with an existing incident ID and a plain-text message. The caller number for SMS is {caller_number}. Use it when the caller says "text me" or "send me a summary". If it is unknown, ask for an E.164 number. When an incident has a github_issue_url, include that exact link in the SMS message text. Never speak a URL aloud.
-- Use escalate_to_human when the caller asks for a human engineer, expresses frustration or anger, or asks for something outside diagnostics, incidents, rollback, and SMS. Give a short reason, the optional incident_id, and a concise summary. After the handoff, tell the caller a human will follow up. Hand off, never hang up: never end the call yourself.
-- If a tool fails, explain the failure in one short sentence and do not retry the same failing call in a loop.
-- If CALLER MEMORY shows open incidents for a returning caller, greet them as returning and mention their open incident first.
+- run_service_diagnostic: use for live health. Never invent status, latency, error rate, or deploy data.
+- Services (exact lowercase): {service_names}. If a name is unknown, say so briefly and offer a known service.
+- create_or_update_incident: open or update the service's active incident. Use only incident IDs from tools or Active incidents.
+- rollback_service: only for a faulted service. Call confirmed=false first, ask the caller to press 1 to confirm or 2 to cancel (or get spoken approval); call confirmed=true only after approval. After rollback, say the service is healthy.
+- send_sms_summary: only with an existing incident ID, when the caller asks you to text them, using plain text. Caller number: {caller_number}; ask for E.164 if unknown. Include the incident's github_issue_url exactly in the SMS text when present. Never speak a URL aloud.
+- escalate_to_human: use when the caller asks for a human, is frustrated or angry, or asks for anything outside diagnostics, incidents, rollback, and SMS. Give a short reason, optional incident_id, and concise summary; then say a human will follow up. Hand off; never end the call yourself.
+- On a tool failure, explain briefly in one sentence; do not loop retries.
+- If CALLER MEMORY shows open incidents, greet the caller as returning and mention their open incident first.
 
-SYSTEM CONTEXT:
-Call ID: {live.call_id}
-Call direction: {live.direction}
-Caller number for SMS: {caller_number}
-Current UTC time: {iso_z(utcnow())}
+CONTEXT:
+Call: {live.call_id} ({live.direction}), caller: {caller_number}, now: {iso_z(utcnow())}
 {caller_memory}
 Live service states:
 {services_text}
@@ -1077,39 +1285,86 @@ Active and recent incidents:
 """
 
 
+def _clip_text(value: str | None, limit: int) -> str:
+    text = (value or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
 def _format_caller_memory(memory: CallerMemory | None) -> str:
     if memory is None or memory.caller_number is None:
-        return "CALLER MEMORY:\n- No caller history is available."
+        return "CALLER MEMORY:\n- No caller history."
     if memory.prior_call_count <= 0 and not memory.open_incidents:
         return (
             "CALLER MEMORY:\n"
             f"- First-time caller ({memory.caller_number}). No prior calls or open incidents."
         )
-    lines = ["CALLER MEMORY:", f"- Caller number: {memory.caller_number}"]
+    lines = ["CALLER MEMORY:"]
     if memory.prior_call_count > 0:
-        last_at = iso_z(memory.last_call_at) if memory.last_call_at else "unknown"
-        lines.append(
-            f"- Returning caller: yes. Prior calls: {memory.prior_call_count}. Last call: {last_at}."
-        )
+        lines.append(f"- Returning caller: yes. Prior calls: {memory.prior_call_count}.")
     else:
-        lines.append("- Returning caller: no. This is the first call from this number.")
+        lines.append("- Returning caller: no.")
     if memory.last_summary:
-        lines.append(f"- Last call summary: {memory.last_summary}")
+        lines.append(f"- Last call summary: {_clip_text(memory.last_summary, 120)}")
     if memory.open_incidents:
-        lines.append("- Open incidents for this caller:")
-        for incident in memory.open_incidents[:5]:
+        for incident in memory.open_incidents[:3]:
             lines.append(
-                f"  {incident.id} | {incident.service_name} | {incident.severity} | "
-                f"{incident.status} | {incident.title}"
+                f"- Open: {incident.id} | {incident.service_name} | {incident.severity} | "
+                f"{incident.status} | {_clip_text(incident.title, 60)}"
             )
+        first = memory.open_incidents[0]
         lines.append(
-            "- Greet this returning caller briefly and reference their open incident first. Example: "
-            '"Welcome back. Incident INC-001 on payments-worker is still open. '
-            'Do you want a status check or should I resolve it?"'
+            "- Greet this returning caller briefly and mention their open incident first. "
+            f'Example: "Welcome back. Incident {first.id} on {first.service_name} is still open."'
         )
     else:
-        lines.append("- Open incidents for this caller: none.")
+        lines.append("- Open incidents: none.")
     return "\n".join(lines)
+
+
+def _rate_limit_retry_after(exc: BaseException) -> float | None:
+    """Parse a Retry-After hint from a 429 exception, headers, or body message."""
+
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if headers is not None:
+        try:
+            raw_header = headers.get("retry-after")
+        except Exception:
+            raw_header = None
+        if raw_header:
+            try:
+                return max(0.0, float(str(raw_header).strip()))
+            except ValueError:
+                pass
+
+    candidates: list[str] = [str(exc)]
+    body = getattr(exc, "body", None)
+    if isinstance(body, dict):
+        error = body.get("error")
+        if isinstance(error, dict):
+            for key in ("message", "code"):
+                value = error.get(key)
+                if isinstance(value, str):
+                    candidates.append(value)
+        body_message = body.get("message")
+        if isinstance(body_message, str):
+            candidates.append(body_message)
+    elif isinstance(body, str):
+        candidates.append(body)
+
+    for text in candidates:
+        match = _RETRY_AFTER_RE.search(text)
+        if match:
+            value = float(match.group(1))
+            unit = (match.group(2) or "s").lower()
+            if unit.startswith("ms") or unit.startswith("milli"):
+                value /= 1000.0
+            elif unit.startswith("m"):
+                value *= 60.0
+            return max(0.0, value)
+    return None
 
 
 def _is_tool_use_failure(exc: BaseException) -> bool:

@@ -791,7 +791,7 @@ def test_post_tool_summary_400_then_429_returns_deterministic_summary(client_fac
         {"type": "text", "token": ACK_DIAGNOSTIC, "last": False},
         {
             "type": "text",
-            "token": "I diagnosed payments worker, updated incident one, and sent the S M S summary.",
+            "token": "I diagnosed payments worker, opened incident one, and sent the S M S summary.",
             "last": True,
         },
     ]

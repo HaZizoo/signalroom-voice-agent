@@ -170,7 +170,13 @@ def create_app(
     )
     gateway = twilio if twilio is not None else make_gateway(settings, guardrails)
     llm_client = llm if llm is not None else OpenAILLMClient(settings, guardrails)
-    agent = VoiceAgent(state=state, gateway=gateway, llm=llm_client, guardrails=guardrails)
+    agent = VoiceAgent(
+        state=state,
+        gateway=gateway,
+        llm=llm_client,
+        guardrails=guardrails,
+        fallback_model=settings.llm_fallback_model or None,
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):

@@ -49,6 +49,7 @@ export default function App() {
   const [escalations, setEscalations] = useState<Record<string, Escalation>>({});
   const [phone, setPhone] = useState('');
   const [mockMode, setMockMode] = useState<boolean | null>(null);
+  const [sidebarAction, setSidebarAction] = useState<'call' | 'chaos' | null>(null);
 
   const handleEvent = useCallback((event: DashboardEvent) => {
     switch (event.type) {
@@ -192,7 +193,13 @@ export default function App() {
 
       <main className="mx-auto grid max-w-[1600px] grid-cols-1 gap-4 px-4 py-4 sm:px-6 lg:h-[calc(100vh-4.5rem)] lg:grid-cols-12 lg:overflow-hidden">
         <div className="flex min-h-0 min-w-0 flex-col gap-4 lg:col-span-3 lg:overflow-y-auto lg:pr-1">
-          <ChaosSwitchPanel apiBaseUrl={API_BASE_URL} services={services} phone={phone} />
+          <ChaosSwitchPanel
+            apiBaseUrl={API_BASE_URL}
+            services={services}
+            phone={phone}
+            active={sidebarAction === 'chaos'}
+            onActionStart={() => setSidebarAction('chaos')}
+          />
           <TriggerCallPanel
             apiBaseUrl={API_BASE_URL}
             calls={calls}
@@ -200,6 +207,8 @@ export default function App() {
             phone={phone}
             onPhoneChange={setPhone}
             avgTtftMs={avgTtftMs}
+            active={sidebarAction === 'call'}
+            onActionStart={() => setSidebarAction('call')}
           />
         </div>
 

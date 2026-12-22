@@ -62,9 +62,13 @@ class FakeLLM:
         scripts: list[Any] | None = None,
         *,
         default_content: str = "All systems are within normal limits.",
+        model: str = "test-model",
+        fallback_model: str = "",
     ) -> None:
         self._scripts = list(scripts or [])
         self.default_content = default_content
+        self.model = model
+        self.fallback_model = fallback_model
         self.calls: list[dict[str, Any]] = []
 
     async def stream(
@@ -73,6 +77,8 @@ class FakeLLM:
         tools: list[dict[str, Any]] | None = None,
         *,
         tool_choice: str | None = None,
+        max_tokens: int | None = None,
+        model: str | None = None,
     ):
         # Copy so later turns or mutations cannot change what the fake saw.
         self.calls.append(
@@ -80,6 +86,8 @@ class FakeLLM:
                 "messages": copy.deepcopy(messages),
                 "tools": copy.deepcopy(tools),
                 "tool_choice": tool_choice,
+                "max_tokens": max_tokens,
+                "model": model,
             }
         )
         script: Any = self._scripts.pop(0) if self._scripts else self.default_content

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import type { ServiceState } from '../types';
 import { extractErrorMessage } from '../lib/format';
@@ -9,6 +9,8 @@ interface ChaosSwitchPanelProps {
   apiBaseUrl: string;
   services: ServiceState[];
   phone: string;
+  active: boolean;
+  onActionStart: () => void;
 }
 
 function statusClasses(status: string): string {
@@ -24,11 +26,24 @@ function statusClasses(status: string): string {
   }
 }
 
-export function ChaosSwitchPanel({ apiBaseUrl, services, phone }: ChaosSwitchPanelProps) {
+export function ChaosSwitchPanel({
+  apiBaseUrl,
+  services,
+  phone,
+  active,
+  onActionStart,
+}: ChaosSwitchPanelProps) {
   const [serviceName, setServiceName] = useState<string>(CHAOS_SERVICES[0]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!active) {
+      setError(null);
+      setNotice(null);
+    }
+  }, [active]);
 
   const byName = new Map(services.map((service) => [service.service_name, service]));
   const target = phone.trim();
@@ -36,6 +51,7 @@ export function ChaosSwitchPanel({ apiBaseUrl, services, phone }: ChaosSwitchPan
   async function handleTrigger(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (submitting) return;
+    onActionStart();
     setError(null);
     setNotice(null);
     if (!target) {
@@ -141,7 +157,7 @@ export function ChaosSwitchPanel({ apiBaseUrl, services, phone }: ChaosSwitchPan
         </button>
       </form>
 
-      {error && (
+      {active && error && (
         <div
           role="alert"
           className="mt-3 rounded-lg border border-rose-500/50 bg-rose-500/10 px-3 py-2 text-xs leading-relaxed text-rose-200"
@@ -149,7 +165,7 @@ export function ChaosSwitchPanel({ apiBaseUrl, services, phone }: ChaosSwitchPan
           {error}
         </div>
       )}
-      {notice && !error && (
+      {active && notice && !error && (
         <div className="mt-3 rounded-lg border border-rose-400/40 bg-rose-400/10 px-3 py-2 text-xs leading-relaxed text-rose-100">
           {notice}
         </div>

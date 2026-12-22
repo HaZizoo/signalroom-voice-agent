@@ -57,6 +57,7 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr
     llm_base_url: str
     llm_model: str = Field(min_length=1)
+    llm_fallback_model: str = ""
     twilio_account_sid: str = ""
     twilio_auth_token: SecretStr = SecretStr("")
     twilio_phone_number: str = ""
