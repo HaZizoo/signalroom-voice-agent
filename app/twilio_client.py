@@ -177,12 +177,11 @@ def build_twiml(public_domain: str, settings: Settings | None = None) -> str:
     )
     speech_hints = settings.twilio_speech_hints if settings is not None else DEFAULT_SPEECH_HINTS
 
-    domain = html.escape(public_domain, quote=True)
-    greeting = html.escape(WELCOME_GREETING, quote=True)
-    ws_url = html.escape(voice_ws_url(domain), quote=True)
+    # Values stay raw here; the attribute renderer below escapes every value exactly once.
+    ws_url = voice_ws_url(public_domain)
     attrs: list[tuple[str, str]] = [
         ("url", ws_url),
-        ("welcomeGreeting", greeting),
+        ("welcomeGreeting", WELCOME_GREETING),
         ("transcriptionProvider", transcription_provider),
         ("speechModel", speech_model),
         ("eotThreshold", eot_threshold),

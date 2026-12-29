@@ -119,11 +119,14 @@ class GitHubIssuesClient:
         repo: str,
         timeout: float = GITHUB_TIMEOUT_SECONDS,
         transport: httpx.AsyncBaseTransport | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> None:
         self._token = (token or "").strip()
         self._repo = (repo or "").strip()
         self._timeout = timeout
         self._transport = transport
+        self._client = client
+        self._owns_client = client is None
 
     @property
     def configured(self) -> bool:
@@ -145,6 +148,27 @@ class GitHubIssuesClient:
     def _issues_url(self) -> str:
         return f"/repos/{self._repo}/issues"
 
+    def _get_client(self) -> httpx.AsyncClient:
+        """Lazily create one shared AsyncClient so connections are reused across calls."""
+
+        if self._client is None or (self._client.is_closed and self._owns_client):
+            self._client = httpx.AsyncClient(
+                base_url=GITHUB_API_BASE,
+                timeout=self._timeout,
+                headers=self._headers(),
+                transport=self._transport,
+            )
+            self._owns_client = True
+        return self._client
+
+    async def aclose(self) -> None:
+        """Close the shared client. Injected clients belong to their caller."""
+
+        client = self._client
+        if client is not None and self._owns_client and not client.is_closed:
+            await client.aclose()
+        self._client = None if self._owns_client else self._client
+
     async def _request(
         self,
         method: str,
@@ -155,15 +179,15 @@ class GitHubIssuesClient:
         if not self.configured:
             raise GitHubError("GitHub integration is not configured.")
         try:
-            async with httpx.AsyncClient(
-                base_url=GITHUB_API_BASE,
-                timeout=self._timeout,
+            client = self._get_client()
+            response = await client.request(
+                method,
+                url,
+                json=json_body,
                 headers=self._headers(),
-                transport=self._transport,
-            ) as client:
-                response = await client.request(method, url, json=json_body)
-                response.raise_for_status()
-                return response
+            )
+            response.raise_for_status()
+            return response
         except httpx.TimeoutException as exc:
             raise GitHubError("GitHub request timed out.") from exc
         except httpx.HTTPStatusError as exc:

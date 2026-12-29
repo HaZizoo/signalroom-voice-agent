@@ -22,7 +22,7 @@ try:
     import websockets
 except ImportError:  # pragma: no cover - dependency comes from uvicorn[standard]
     print("The 'websockets' package is required. Run: python -m pip install -r requirements.txt")
-    raise SystemExit(1)
+    raise SystemExit(1) from None
 
 
 def _mask_phone(number: str) -> str:
@@ -162,7 +162,7 @@ def main() -> None:
     try:
         raise SystemExit(asyncio.run(_run(args)))
     except KeyboardInterrupt:
-        raise SystemExit(130)
+        raise SystemExit(130) from None
 
 
 if __name__ == "__main__":

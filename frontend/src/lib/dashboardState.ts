@@ -1,6 +1,9 @@
 import type {
   CallRecord,
+  CallReconnected,
   Incident,
+  SmsLogEntryData,
+  SmsReceived,
   SmsUpdated,
   ToolCompleted,
   ToolEntry,
@@ -10,10 +13,7 @@ import type {
   TranscriptMessageEntry,
 } from '../types';
 
-export interface SmsLogEntry {
-  id: string;
-  sms: SmsUpdated;
-}
+export type SmsLogEntry = SmsLogEntryData;
 
 const MAX_TRANSCRIPT_ENTRIES = 300;
 const MAX_SMS_ENTRIES = 100;
@@ -55,7 +55,63 @@ export function upsertIncident(incidents: Incident[], incident: Incident): Incid
 }
 
 export function addSms(entries: SmsLogEntry[], sms: SmsUpdated): SmsLogEntry[] {
-  return [{ id: makeId(), sms }, ...entries].slice(0, MAX_SMS_ENTRIES);
+  const entry: SmsLogEntry = { id: makeId(), kind: 'sent', sms };
+  return [entry, ...entries].slice(0, MAX_SMS_ENTRIES);
+}
+
+export function addReceivedSms(entries: SmsLogEntry[], sms: SmsReceived): SmsLogEntry[] {
+  const entry: SmsLogEntry = { id: makeId(), kind: 'received', sms };
+  return [entry, ...entries].slice(0, MAX_SMS_ENTRIES);
+}
+
+/** Hydrate the SMS log from a dashboard snapshot (newest first, deduped by id). */
+export function hydrateSmsLog(
+  entries: readonly SmsLogEntryData[] | null | undefined,
+): SmsLogEntry[] {
+  if (!Array.isArray(entries)) return [];
+  const seen = new Set<string>();
+  const hydrated: SmsLogEntry[] = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    if (entry.kind !== 'sent' && entry.kind !== 'received') continue;
+    if (!entry.sms || typeof entry.sms !== 'object') continue;
+    const id = typeof entry.id === 'string' && entry.id.length > 0 ? entry.id : makeId();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    let normalized: SmsLogEntryData;
+    if (entry.kind === 'received') {
+      normalized = { id, kind: 'received', sms: entry.sms };
+    } else {
+      normalized = { id, kind: 'sent', sms: entry.sms };
+    }
+    hydrated.push(normalized);
+    if (hydrated.length >= MAX_SMS_ENTRIES) break;
+  }
+  return hydrated;
+}
+
+/** Mark the reconnected call active again once Twilio restores the voice socket. */
+export function applyCallReconnected(
+  calls: CallRecord[],
+  reconnected: CallReconnected,
+): CallRecord[] {
+  let changed = false;
+  const updated = calls.map((call) => {
+    if (
+      call.id !== reconnected.call_id &&
+      call.provider_call_sid !== reconnected.provider_call_sid
+    ) {
+      return call;
+    }
+    changed = true;
+    return {
+      ...call,
+      status: 'in_progress' as const,
+      ended_at: null,
+      end_reason: null,
+    };
+  });
+  return changed ? updated : calls;
 }
 
 function finalizeStreamingAgent(entries: TranscriptEntry[], callId?: string): TranscriptEntry[] {

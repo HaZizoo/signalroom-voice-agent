@@ -73,6 +73,9 @@ export function IncidentPanel({
     void sendReply(replyBody);
   }
 
+  const sentCount = smsLog.filter((entry) => entry.kind === 'sent').length;
+  const receivedCount = smsLog.length - sentCount;
+
   return (
     <div className="flex shrink-0 flex-col gap-4">
       <section className="flex shrink-0 flex-col overflow-hidden rounded-xl border border-slate-800 bg-slate-900/60 shadow-lg shadow-black/20">
@@ -147,7 +150,7 @@ export function IncidentPanel({
             SMS Log
           </h2>
           <span className="shrink-0 rounded border border-slate-700 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-            {smsLog.length} sent
+            {receivedCount > 0 ? `${sentCount} sent · ${receivedCount} received` : `${sentCount} sent`}
           </span>
         </div>
 
@@ -204,13 +207,54 @@ export function IncidentPanel({
 
         <div className="max-h-[280px] min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3 lg:max-h-none lg:flex-none lg:overflow-visible">
           {smsLog.length === 0 ? (
-            <p className="text-xs text-slate-500">No SMS summaries sent yet.</p>
+            <p className="text-xs text-slate-500">No SMS activity yet.</p>
           ) : (
-            smsLog.map(({ id, sms }) => {
+            smsLog.map((entry) => {
+              if (entry.kind === 'received') {
+                const sms = entry.sms;
+                return (
+                  <article
+                    key={entry.id}
+                    className="rounded-lg border border-slate-800 bg-slate-950/60 p-3"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded-full border border-sky-500/50 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-sky-200">
+                        RECEIVED
+                      </span>
+                      {sms.command && sms.command !== 'unknown' && (
+                        <span className="font-mono text-xs font-semibold text-slate-200">
+                          {sms.command.toUpperCase()}
+                        </span>
+                      )}
+                      {sms.incident_id && (
+                        <span className="font-mono text-[11px] text-slate-400">
+                          {sms.incident_id}
+                        </span>
+                      )}
+                      <span className="ml-auto font-mono text-[11px] text-slate-400">
+                        {sms.from_number}
+                      </span>
+                    </div>
+                    <p className="mt-2 whitespace-pre-wrap break-words text-xs leading-relaxed text-slate-200 [overflow-wrap:anywhere]">
+                      {sms.body}
+                    </p>
+                    {sms.reply && (
+                      <p className="mt-1.5 break-words text-[11px] leading-relaxed text-slate-400">
+                        Reply: {sms.reply}
+                      </p>
+                    )}
+                    <p className="mt-1.5 break-all font-mono text-[10px] text-slate-500">
+                      {formatClock(sms.received_at)}
+                    </p>
+                  </article>
+                );
+              }
+
+              const sms = entry.sms;
               const mocked = sms.status === 'mock_sent';
               return (
                 <article
-                  key={id}
+                  key={entry.id}
                   className="rounded-lg border border-slate-800 bg-slate-950/60 p-3"
                 >
                   <div className="flex flex-wrap items-center gap-2">

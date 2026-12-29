@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import inspect
 import json
 import logging
 import re
@@ -12,12 +11,27 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any, Protocol, runtime_checkable
+from typing import Any
 
-from openai import AsyncOpenAI, BadRequestError, RateLimitError
+from openai import BadRequestError, RateLimitError
 
-from app.config import GuardrailSettings, Settings
+from app.config import GuardrailSettings
 from app.db import CallerMemory
+from app.llm_client import (
+    LLMClient,
+    LLMStreamItem,
+    LLMToolCallDelta,
+    LLMTextDelta,
+    OpenAILLMClient,
+    collect_stream,
+    rate_limit_retry_after,
+)
+from app.spoken import (
+    collapse_repeated_text,
+    sanitize_spoken,
+    service_spoken_form,
+    split_spoken_sentences,
+)
 from app.models import (
     ACK_DIAGNOSTIC,
     ACK_INCIDENT,
@@ -45,6 +59,18 @@ from app.twilio_client import RelaySink
 
 logger = logging.getLogger(__name__)
 
+# Re-exported for tests and adapters that imported these from voice_agent historically.
+__all__ = [
+    "LLMClient",
+    "LLMTextDelta",
+    "LLMToolCallDelta",
+    "OpenAILLMClient",
+    "VoiceAgent",
+    "sanitize_spoken",
+    "service_spoken_form",
+    "split_spoken_sentences",
+]
+
 # Voice replies are short. Small max_tokens caps Groq TPM reservation per request.
 TOOL_ROUND_MAX_TOKENS = 256
 FINAL_SUMMARY_MAX_TOKENS = 120
@@ -57,277 +83,6 @@ TOOL_FREE_SYSTEM_PROMPT = (
     "Say API as A P I, SMS as S M S, SEV1 as severity one, INC-001 as incident one, "
     "ms as milliseconds, % as percent."
 )
-_RETRY_AFTER_RE = re.compile(
-    r"(?:try again|retry) in\s+([0-9]+(?:\.[0-9]+)?)\s*"
-    r"(ms|milliseconds?|s|sec(?:onds?)?|m|min(?:utes?)?)?",
-    re.IGNORECASE,
-)
-
-
-# ---------------------------------------------------------------------------
-# LLM streaming interface and OpenAI-compatible implementation
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class LLMTextDelta:
-    content: str
-
-
-@dataclass(frozen=True)
-class LLMToolCallDelta:
-    index: int
-    id: str | None = None
-    name: str | None = None
-    arguments_delta: str = ""
-
-
-LLMStreamItem = LLMTextDelta | LLMToolCallDelta
-
-
-@runtime_checkable
-class LLMClient(Protocol):
-    def stream(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-        *,
-        tool_choice: str | None = None,
-        max_tokens: int | None = None,
-        model: str | None = None,
-    ) -> AsyncIterator[LLMStreamItem]: ...
-
-
-class OpenAILLMClient:
-    """Thin async streaming adapter around any OpenAI-compatible chat endpoint."""
-
-    def __init__(self, settings: Settings, guardrails: GuardrailSettings) -> None:
-        # The SDK must not stall a live voice call with hidden exponential backoff.
-        # VoiceAgent handles the single fallback or short-wait retry itself.
-        self._client = AsyncOpenAI(
-            api_key=settings.openai_api_key.get_secret_value(),
-            base_url=settings.llm_base_url,
-            timeout=guardrails.llm_timeout_seconds,
-            max_retries=0,
-        )
-        self.model = settings.llm_model
-        fallback = (settings.llm_fallback_model or "").strip()
-        self.fallback_model = fallback if fallback and fallback != self.model else ""
-
-    async def stream(
-        self,
-        messages: list[dict[str, Any]],
-        tools: list[dict[str, Any]] | None = None,
-        *,
-        tool_choice: str | None = None,
-        max_tokens: int | None = None,
-        model: str | None = None,
-    ) -> AsyncIterator[LLMStreamItem]:
-        kwargs: dict[str, Any] = {
-            "model": model or self.model,
-            "messages": messages,
-            "stream": True,
-        }
-        if max_tokens is not None:
-            kwargs["max_tokens"] = max_tokens
-        if tools:
-            kwargs["tools"] = tools
-            kwargs["tool_choice"] = tool_choice or "auto"
-
-        stream = await self._client.chat.completions.create(**kwargs)
-        try:
-            async for chunk in stream:
-                choices = getattr(chunk, "choices", None) or []
-                if not choices:
-                    continue
-                delta = getattr(choices[0], "delta", None)
-                if delta is None:
-                    continue
-                content = getattr(delta, "content", None)
-                if content:
-                    yield LLMTextDelta(content)
-                for tool_call in getattr(delta, "tool_calls", None) or []:
-                    function = getattr(tool_call, "function", None)
-                    index = getattr(tool_call, "index", 0)
-                    yield LLMToolCallDelta(
-                        index=index if isinstance(index, int) else 0,
-                        id=getattr(tool_call, "id", None),
-                        name=(getattr(function, "name", None) if function is not None else None),
-                        arguments_delta=(
-                            getattr(function, "arguments", None) or ""
-                            if function is not None
-                            else ""
-                        ),
-                    )
-        finally:
-            close = getattr(stream, "close", None)
-            if close is not None:
-                try:
-                    result = close()
-                    if inspect.isawaitable(result):
-                        await result
-                except Exception:
-                    pass
-
-    async def aclose(self) -> None:
-        try:
-            result = self._client.close()
-            if inspect.isawaitable(result):
-                await result
-        except Exception:
-            pass
-
-
-# ---------------------------------------------------------------------------
-# Spoken-form sanitization and sentence splitting
-# ---------------------------------------------------------------------------
-
-_EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D\u20E3]+")
-_SENTENCE_END_RE = re.compile(r"[.!?]+(?=\s|$)")
-
-_SERVICE_SPOKEN = {
-    "checkout-api": "checkout A P I",
-    "payments-api": "payments A P I",
-    "search-api": "search A P I",
-    "auth-service": "auth service",
-    "notifications-worker": "notifications worker",
-    "payments-worker": "payments worker",
-    "auth-api": "auth A P I",
-    "postgres-primary": "postgres primary",
-    "cdn-edge": "C D N edge",
-}
-
-_ONES = {
-    0: "zero", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six",
-    7: "seven", 8: "eight", 9: "nine", 10: "ten", 11: "eleven", 12: "twelve",
-    13: "thirteen", 14: "fourteen", 15: "fifteen", 16: "sixteen", 17: "seventeen",
-    18: "eighteen", 19: "nineteen",
-}
-_TENS = {2: "twenty", 3: "thirty", 4: "forty", 5: "fifty", 6: "sixty", 7: "seventy", 8: "eighty", 9: "ninety"}
-
-
-def _below_hundred(number: int) -> str:
-    if number < 20:
-        return _ONES[number]
-    tens, ones = divmod(number, 10)
-    return _TENS[tens] if ones == 0 else f"{_TENS[tens]} {_ONES[ones]}"
-
-
-def _number_to_words(value: str) -> str:
-    try:
-        number = int(value)
-    except (TypeError, ValueError):
-        return value
-    if number < 0 or number > 9999:
-        return " ".join(value)
-    if number == 0:
-        return "zero"
-    thousands, remainder = divmod(number, 1000)
-    hundreds, remainder = divmod(remainder, 100)
-    parts: list[str] = []
-    if thousands:
-        parts.extend([_below_hundred(thousands), "thousand"])
-    if hundreds:
-        parts.extend([_ONES[hundreds], "hundred"])
-    if remainder:
-        parts.append(_below_hundred(remainder))
-    return " ".join(parts)
-
-
-def sanitize_spoken(text: str) -> str:
-    """Turn model text into plain spoken English with no markdown, emojis, or raw symbols."""
-
-    if not text:
-        return ""
-
-    cleaned = re.sub(r"```.*?```", " ", text, flags=re.S)
-    cleaned = re.sub(r"`([^`]*)`", r"\1", cleaned)
-    cleaned = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", cleaned)
-    cleaned = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", cleaned)
-    cleaned = re.sub(r"https?://\S+|www\.\S+", " ", cleaned, flags=re.I)
-    cleaned = _EMOJI_RE.sub("", cleaned)
-    cleaned = re.sub(r"(?m)^\s{0,3}(?:#{1,6}\s+|[-*+•>]\s+|\d+[.)]\s+)", "", cleaned)
-    cleaned = cleaned.replace("•", " ")
-    cleaned = re.sub(r"[*_`~#>|]+", " ", cleaned)
-
-    for service_name, spoken in _SERVICE_SPOKEN.items():
-        cleaned = re.sub(
-            rf"(?<![A-Za-z0-9-]){re.escape(service_name)}(?![A-Za-z0-9-])",
-            spoken,
-            cleaned,
-            flags=re.I,
-        )
-
-    sev_words = {"1": "one", "2": "two", "3": "three", "4": "four"}
-    cleaned = re.sub(
-        r"\bSEV[- ]?([1-4])\b",
-        lambda m: f"severity {sev_words[m.group(1)]}",
-        cleaned,
-        flags=re.I,
-    )
-    cleaned = re.sub(
-        r"\bINC-([0-9]+)\b",
-        lambda m: f"incident {_number_to_words(m.group(1))}",
-        cleaned,
-        flags=re.I,
-    )
-    cleaned = re.sub(
-        r"\bP([0-9]{2,3})\b",
-        lambda m: f"P {_number_to_words(m.group(1))}",
-        cleaned,
-    )
-    cleaned = re.sub(r"\bms\b", "milliseconds", cleaned)
-    cleaned = cleaned.replace("%", " percent")
-    cleaned = cleaned.replace("&", " and ")
-    cleaned = re.sub(r"\b([A-Z]{2,5})\b", lambda m: " ".join(m.group(1)), cleaned)
-
-    cleaned = re.sub(r"(?<=\w)-(?=\w)", " ", cleaned)
-    cleaned = cleaned.replace("_", " ")
-    cleaned = cleaned.replace("/", " slash ")
-    cleaned = re.sub(r"[\[\]{}()<>\"“”]", " ", cleaned)
-    cleaned = cleaned.replace(":", ",").replace(";", ",")
-    cleaned = re.sub(r"[^\w\s.,?!'’]", " ", cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    cleaned = re.sub(r"\s+([,.?!])", r"\1", cleaned)
-    cleaned = re.sub(r"\.{2,}", ".", cleaned)
-    cleaned = re.sub(r",{2,}", ",", cleaned)
-    return cleaned.strip()
-
-
-def _collapse_repeated_text(text: str) -> str:
-    """Collapse a final answer that the model stream delivered twice in one piece."""
-
-    stripped = text.strip()
-    if len(stripped) < 16:
-        return text
-    for split_at in range(8, len(stripped) - 7):
-        left = stripped[:split_at].strip()
-        right = stripped[split_at:].strip()
-        if left and left == right:
-            return left
-    return text
-
-
-def split_spoken_sentences(text: str) -> list[str]:
-    """Sanitize text and split it into complete, punctuated sentences."""
-
-    cleaned = sanitize_spoken(text)
-    if not cleaned:
-        return []
-    sentences: list[str] = []
-    start = 0
-    for match in _SENTENCE_END_RE.finditer(cleaned):
-        piece = cleaned[start:match.end()].strip()
-        if piece:
-            sentences.append(piece)
-        start = match.end()
-    tail = cleaned[start:].strip()
-    if tail:
-        if not re.search(r"[.!?]$", tail):
-            tail += "."
-        sentences.append(tail)
-    return sentences
-
 
 # ---------------------------------------------------------------------------
 # Turn runtime
@@ -891,7 +646,7 @@ class VoiceAgent:
                         fallback_model,
                     )
                     continue
-                delay = _rate_limit_retry_after(exc)
+                delay = rate_limit_retry_after(exc)
                 if (
                     not short_wait_used
                     and delay is not None
@@ -924,61 +679,25 @@ class VoiceAgent:
         messages = await self._build_llm_messages(turn, tools_disabled=not offer_tools)
         tools = TOOL_SCHEMAS if offer_tools else None
         tool_choice = "auto" if offer_tools else None
-        iterator: AsyncIterator[LLMStreamItem] | None = None
-        content_parts: list[str] = []
-        pending: dict[int, dict[str, str]] = {}
-        first_item = True
-        ttft_ms: int | None = None
-        started = time.perf_counter()
-
-        try:
-            iterator = self.llm.stream(
-                messages,
-                tools,
-                tool_choice=tool_choice,
-                max_tokens=max_tokens,
-                model=model,
+        iterator: AsyncIterator[LLMStreamItem] = self.llm.stream(
+            messages,
+            tools,
+            tool_choice=tool_choice,
+            max_tokens=max_tokens,
+            model=model,
+        )
+        collected = await collect_stream(
+            iterator, timeout_seconds=self.guardrails.llm_timeout_seconds
+        )
+        tool_calls = [
+            _ToolCall(
+                id=call.id or f"call_{uuid.uuid4().hex[:16]}",
+                name=call.name,
+                arguments=call.arguments,
             )
-            async with asyncio.timeout(self.guardrails.llm_timeout_seconds):
-                async for item in iterator:
-                    if first_item:
-                        first_item = False
-                        ttft_ms = max(
-                            0,
-                            int(round((time.perf_counter() - started) * 1000)),
-                        )
-                    if isinstance(item, LLMTextDelta):
-                        if item.content:
-                            content_parts.append(item.content)
-                    elif isinstance(item, LLMToolCallDelta):
-                        index = item.index if isinstance(item.index, int) and item.index >= 0 else len(pending)
-                        entry = pending.setdefault(index, {"id": "", "name": "", "arguments": ""})
-                        if item.id:
-                            entry["id"] = item.id
-                        if item.name:
-                            entry["name"] += item.name
-                        if item.arguments_delta:
-                            entry["arguments"] += item.arguments_delta
-        finally:
-            if iterator is not None:
-                aclose = getattr(iterator, "aclose", None)
-                if aclose is not None:
-                    try:
-                        await aclose()
-                    except (asyncio.CancelledError, Exception):
-                        pass
-
-        tool_calls: list[_ToolCall] = []
-        for index in sorted(pending):
-            entry = pending[index]
-            tool_calls.append(
-                _ToolCall(
-                    id=entry["id"] or f"call_{uuid.uuid4().hex[:16]}",
-                    name=entry["name"].strip(),
-                    arguments=entry["arguments"],
-                )
-            )
-        return "".join(content_parts), tool_calls, ttft_ms
+            for call in collected.tool_calls
+        ]
+        return collected.content, tool_calls, collected.ttft_ms
 
     async def _execute_tool_round(
         self,
@@ -1142,7 +861,7 @@ class VoiceAgent:
     async def _speak_final(
         self, turn: ActiveTurn, content: str, *, llm_ttft_ms: int | None = None
     ) -> str | None:
-        sentences = split_spoken_sentences(_collapse_repeated_text(content))
+        sentences = split_spoken_sentences(collapse_repeated_text(content))
         remaining = self.guardrails.max_spoken_sentences - turn.sentences_spoken
         if not sentences or remaining <= 0:
             return None
@@ -1322,49 +1041,6 @@ def _format_caller_memory(memory: CallerMemory | None) -> str:
         lines.append("- Open incidents: none.")
     return "\n".join(lines)
 
-
-def _rate_limit_retry_after(exc: BaseException) -> float | None:
-    """Parse a Retry-After hint from a 429 exception, headers, or body message."""
-
-    response = getattr(exc, "response", None)
-    headers = getattr(response, "headers", None)
-    if headers is not None:
-        try:
-            raw_header = headers.get("retry-after")
-        except Exception:
-            raw_header = None
-        if raw_header:
-            try:
-                return max(0.0, float(str(raw_header).strip()))
-            except ValueError:
-                pass
-
-    candidates: list[str] = [str(exc)]
-    body = getattr(exc, "body", None)
-    if isinstance(body, dict):
-        error = body.get("error")
-        if isinstance(error, dict):
-            for key in ("message", "code"):
-                value = error.get(key)
-                if isinstance(value, str):
-                    candidates.append(value)
-        body_message = body.get("message")
-        if isinstance(body_message, str):
-            candidates.append(body_message)
-    elif isinstance(body, str):
-        candidates.append(body)
-
-    for text in candidates:
-        match = _RETRY_AFTER_RE.search(text)
-        if match:
-            value = float(match.group(1))
-            unit = (match.group(2) or "s").lower()
-            if unit.startswith("ms") or unit.startswith("milli"):
-                value /= 1000.0
-            elif unit.startswith("m"):
-                value *= 60.0
-            return max(0.0, value)
-    return None
 
 
 def _is_tool_use_failure(exc: BaseException) -> bool:

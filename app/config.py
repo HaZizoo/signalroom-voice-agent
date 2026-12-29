@@ -36,6 +36,9 @@ class GuardrailSettings(BaseModel):
     max_call_seconds: float = Field(default=240.0, gt=0)
     outbound_rate_limit: int = Field(default=3, ge=1)
     outbound_rate_window_seconds: float = Field(default=600.0, gt=0)
+    # Anti-fraud pacing shared by every outbound entry point (calls + Chaos Switch).
+    outbound_global_rpm: int = Field(default=5, ge=1)
+    outbound_daily_cap: int = Field(default=50, ge=1)
     llm_timeout_seconds: float = Field(default=15.0, gt=0)
     max_tool_rounds: int = Field(default=5, ge=0, le=10)
     max_tool_calls_per_turn: int = Field(default=6, ge=0, le=50)
@@ -80,10 +83,31 @@ class Settings(BaseSettings):
     twilio_speech_hints: str = DEFAULT_SPEECH_HINTS
     twilio_validate_signatures: bool = True
     escalation_phone_number: str = ""
+    # Outbound anti-fraud controls. Empty token/prefix defaults keep the open demo behavior.
+    allowed_phone_prefixes: str = ""
+    demo_access_token: SecretStr = SecretStr("")
+    outbound_global_rpm: int = Field(default=5, ge=1)
+    outbound_daily_cap: int = Field(default=50, ge=1)
+
+    def build_guardrails(self) -> GuardrailSettings:
+        """Process guardrails, including the env-tunable outbound anti-fraud caps."""
+
+        return GuardrailSettings(
+            outbound_global_rpm=self.outbound_global_rpm,
+            outbound_daily_cap=self.outbound_daily_cap,
+        )
 
     @property
     def cors_origin_list(self) -> list[str]:
         return [origin.strip() for origin in self.cors_origins.split(",") if origin.strip()]
+
+    @property
+    def allowed_phone_prefix_list(self) -> list[str]:
+        return [prefix.strip() for prefix in self.allowed_phone_prefixes.split(",") if prefix.strip()]
+
+    @property
+    def demo_token_enabled(self) -> bool:
+        return bool(self.demo_access_token.get_secret_value().strip())
 
     @property
     def github_configured(self) -> bool:
@@ -183,6 +207,17 @@ class Settings(BaseSettings):
         if value and not E164_PATTERN.fullmatch(value):
             raise ValueError("ESCALATION_PHONE_NUMBER must be E.164 when set.")
         return value
+
+    @field_validator("allowed_phone_prefixes")
+    @classmethod
+    def _validate_allowed_phone_prefixes(cls, value: str) -> str:
+        prefixes = [prefix.strip() for prefix in value.split(",") if prefix.strip()]
+        for prefix in prefixes:
+            if not re.fullmatch(r"\+[1-9][0-9]{0,3}", prefix):
+                raise ValueError(
+                    "ALLOWED_PHONE_PREFIXES must be comma-separated country prefixes like +1,+49."
+                )
+        return ",".join(prefixes)
 
     @model_validator(mode="after")
     def _validate_twilio_requirements(self) -> "Settings":

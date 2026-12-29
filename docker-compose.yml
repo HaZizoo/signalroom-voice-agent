@@ -1,0 +1,16 @@
+services:
+  signalroom:
+    build: .
+    image: signalroom:local
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      SIGNALROOM_DB_PATH: /data/signalroom.db
+    volumes:
+      - signalroom-data:/data
+    restart: unless-stopped
+
+volumes:
+  signalroom-data:

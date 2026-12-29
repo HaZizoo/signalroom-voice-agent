@@ -137,12 +137,17 @@ export interface CallReconnected {
   reconnected_at: string;
 }
 
+export type SmsLogEntryData =
+  | { id: string; kind: 'sent'; sms: SmsUpdated }
+  | { id: string; kind: 'received'; sms: SmsReceived };
+
 export interface SnapshotData {
   calls: CallRecord[];
   incidents: Incident[];
   services?: ServiceState[];
   escalations?: Escalation[];
   twilio_mock_mode?: boolean;
+  sms_log?: SmsLogEntryData[];
 }
 
 export type DashboardEvent =

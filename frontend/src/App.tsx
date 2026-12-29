@@ -6,11 +6,14 @@ import { TranscriptPanel } from './components/TranscriptPanel';
 import { TriggerCallPanel } from './components/TriggerCallPanel';
 import { useDashboard } from './hooks/useDashboard';
 import {
+  addReceivedSms,
   addSms,
+  applyCallReconnected,
   applyToolCompleted,
   applyToolStarted,
   applyTranscript,
   finalizeCallTranscript,
+  hydrateSmsLog,
   sortCalls,
   sortIncidents,
   upsertCall,
@@ -50,6 +53,7 @@ export default function App() {
   const [phone, setPhone] = useState('');
   const [mockMode, setMockMode] = useState<boolean | null>(null);
   const [sidebarAction, setSidebarAction] = useState<'call' | 'chaos' | null>(null);
+  const [reconnectNotice, setReconnectNotice] = useState<string | null>(null);
 
   const handleEvent = useCallback((event: DashboardEvent) => {
     switch (event.type) {
@@ -67,6 +71,9 @@ export default function App() {
           }
           setEscalations(next);
         }
+        if (Array.isArray(event.data.sms_log)) {
+          setSmsLog(hydrateSmsLog(event.data.sms_log));
+        }
         const snapshotMode = event.data.twilio_mock_mode;
         if (typeof snapshotMode === 'boolean') {
           setMockMode(snapshotMode);
@@ -79,6 +86,22 @@ export default function App() {
           setTranscript((previous) => finalizeCallTranscript(previous, event.data.id));
         }
         break;
+      case 'call.reconnected': {
+        const reconnected = event.data;
+        setCalls((previous) => applyCallReconnected(previous, reconnected));
+        const restored = reconnected.restored_history_messages;
+        const restoredLabel =
+          restored > 0
+            ? ` · ${restored} history ${restored === 1 ? 'message' : 'messages'} restored`
+            : '';
+        const rollbackLabel = reconnected.pending_rollback
+          ? ` · rollback awaiting confirmation on ${reconnected.pending_rollback}`
+          : '';
+        setReconnectNotice(
+          `Call ${reconnected.provider_call_sid} reconnected${restoredLabel}${rollbackLabel}`,
+        );
+        break;
+      }
       case 'incident.updated':
         setIncidents((previous) => upsertIncident(previous, event.data));
         break;
@@ -90,6 +113,9 @@ export default function App() {
         break;
       case 'sms.updated':
         setSmsLog((previous) => addSms(previous, event.data));
+        break;
+      case 'sms.received':
+        setSmsLog((previous) => addReceivedSms(previous, event.data));
         break;
       case 'transcript.chunk':
         setTranscript((previous) => applyTranscript(previous, event.data));
@@ -119,6 +145,12 @@ export default function App() {
     API_BASE_URL,
     handleEvent,
   );
+
+  useEffect(() => {
+    if (!reconnectNotice) return;
+    const timer = window.setTimeout(() => setReconnectNotice(null), 12000);
+    return () => window.clearTimeout(timer);
+  }, [reconnectNotice]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -188,6 +220,15 @@ export default function App() {
       {connection === 'reconnecting' && (
         <div className="border-b border-amber-400/20 bg-amber-400/5 px-4 py-1.5 text-center text-xs text-amber-200 sm:px-6">
           Dashboard stream is reconnecting to {API_BASE_URL}. Start the backend if it is not running.
+        </div>
+      )}
+
+      {reconnectNotice && (
+        <div
+          role="status"
+          className="border-b border-emerald-400/20 bg-emerald-400/5 px-4 py-1.5 text-center text-xs text-emerald-200 sm:px-6"
+        >
+          {reconnectNotice}
         </div>
       )}
 

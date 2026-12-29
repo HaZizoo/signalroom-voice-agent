@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from datetime import datetime
 from typing import Any, Literal
 
@@ -417,12 +418,19 @@ class SmsReceivedData(StrictOutput):
     received_at: datetime
 
 
+class SmsLogEntryData(StrictOutput):
+    id: str = Field(default_factory=lambda: uuid.uuid4().hex)
+    kind: Literal["sent", "received"]
+    sms: SmsUpdatedData | SmsReceivedData
+
+
 class SnapshotData(StrictOutput):
     calls: list[CallRecord]
     incidents: list[Incident]
     services: list[ServiceState]
     twilio_mock_mode: bool
     escalations: list[Escalation] = Field(default_factory=list)
+    sms_log: list[SmsLogEntryData] = Field(default_factory=list)
 
 
 class DashboardEvent(StrictOutput):

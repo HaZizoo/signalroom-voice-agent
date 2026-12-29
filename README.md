@@ -78,6 +78,12 @@ cp .env.example .env
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
 ```
 
+Runtime dependencies live in `requirements.txt` (mirrored in `pyproject.toml`). Test and lint tooling (`pytest`, `pytest-asyncio`, `httpx`, `ruff`, `mypy`) is declared in `pyproject.toml` under `[project.optional-dependencies].dev`:
+
+```bash
+pip install -e ".[dev]"
+```
+
 ### Frontend
 
 ```bash
@@ -92,8 +98,34 @@ Open `http://127.0.0.1:5173`.
 ### Tests and build
 
 ```bash
+pip install -e ".[dev]"
+ruff check .
+mypy app
 python -m pytest -q
-cd frontend && npm run build
+
+cd frontend
+npm ci
+npm test -- --run
+npm run build
+```
+
+The same checks run in GitHub Actions on every push and pull request to `main` (`.github/workflows/ci.yml`):
+
+- **Backend (Python 3.12):** `ruff check .`, `mypy app`, `python -m pytest -q`.
+- **Frontend (Node 22):** `npm ci`, `npm test -- --run`, `npm run build`.
+
+### Docker
+
+```bash
+cp .env.example .env   # fill in the required values, keep TWILIO_MOCK_MODE=true to start
+docker compose up --build
+```
+
+The image installs only `requirements.txt`, runs `uvicorn app.main:app` as the unprivileged `signalroom` user, and stores SQLite at `/data/signalroom.db` on the `signalroom-data` volume. Set `PORT` to change the listening port. To run without Compose:
+
+```bash
+docker build -t signalroom .
+docker run --rm -p 8000:8000 --env-file .env -v signalroom-data:/data signalroom
 ```
 
 ### Environment variables
@@ -118,6 +150,11 @@ Full defaults and examples are in [`.env.example`](.env.example).
 | `ESCALATION_PHONE_NUMBER` | empty | Optional E.164 handoff number for `escalate_to_human`. |
 | `GITHUB_TOKEN`, `GITHUB_REPO` | empty | GitHub issue sync. `GITHUB_REPO` uses `owner/repo`. |
 | `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated browser origins allowed to call the API. |
+| `SIGNALROOM_DB_PATH` | `./signalroom.db` | SQLite database file. The Docker image sets `/data/signalroom.db`. |
+| `OUTBOUND_GLOBAL_RPM` | `5` | Global outbound calls per minute, shared by `/api/calls/outbound` and `/api/chaos/trigger`. |
+| `OUTBOUND_DAILY_CAP` | `50` | Maximum outbound calls per UTC day across both outbound entry points. |
+| `ALLOWED_PHONE_PREFIXES` | empty (all prefixes) | Comma-separated E.164 country prefixes allowed for outbound calls, e.g. `+1,+49`. Other destinations return `403 phone_prefix_not_allowed`. |
+| `DEMO_ACCESS_TOKEN` | empty (disabled) | When set, `/api/calls/outbound` and `/api/chaos/trigger` require `X-Demo-Token: <token>` or `Authorization: Bearer <token>`. |
 
 **Frontend** ([`frontend/.env.example`](frontend/.env.example))
 
