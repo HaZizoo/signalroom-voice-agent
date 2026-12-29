@@ -46,7 +46,7 @@ from app.spoken import (
     service_spoken_form,
     split_spoken_sentences,
 )
-from app.state import AppState, LiveCall, iso_z, utcnow
+from app.state import SERVICE_SEEDS, AppState, LiveCall, iso_z, utcnow
 from app.tools import (
     KNOWN_SERVICE_NAMES,
     TOOL_NAMES,
@@ -350,11 +350,17 @@ class VoiceAgent:
                 if _is_tool_use_failure(exc):
                     if await self._recover_without_tools(turn):
                         return
-                    await self._send_fallback(turn, self._fallback_for(exc))
+                    if self._fallback_model():
+                        await self._send_resilient_fallback(turn, exc)
+                    else:
+                        await self._send_fallback(turn, self._fallback_for(exc))
                     return
                 if await self._speak_tool_result_summary(turn):
                     return
-                await self._send_fallback(turn, self._fallback_for(exc))
+                if self._fallback_model():
+                    await self._send_resilient_fallback(turn, exc)
+                else:
+                    await self._send_fallback(turn, self._fallback_for(exc))
                 return
 
             if ttft_ms is not None:
@@ -388,6 +394,73 @@ class VoiceAgent:
         if isinstance(exc, TimeoutError) or "timeout" in type(exc).__name__.lower():
             return FALLBACK_TIMEOUT_MESSAGE
         return FALLBACK_MESSAGE
+
+    async def _send_resilient_fallback(self, turn: ActiveTurn, exc: BaseException) -> None:
+        """Answer a live call from current state when both configured models fail."""
+        live = turn.live
+        prompt = str(live.history[turn.base_len].get("content", "")).lower()
+        pending = self.state.get_pending_rollback(live.call_id)
+        reason = type(exc).__name__
+        services = await self.state.list_services()
+        degraded = [service for service in services if service.status != "healthy"]
+        service_names = [service.service_name for service in degraded]
+
+        if pending and re.search(r"\b(yes|confirm|approve|go ahead|roll it back)\b", prompt):
+            envelope = await dispatch_tool(
+                "rollback_service", {"service_name": pending, "confirmed": True},
+                ToolRuntime(self.state, self.gateway, live.call_id, live.caller_number, live.provider_call_sid),
+            )
+            spoken = service_spoken_form(pending, capitalize=True)
+            message = f"Rollback confirmed. {spoken} is healthy again." if envelope.ok else "Sorry, the rollback failed. Please try again."
+        elif pending and re.search(r"\b(no|cancel|stop|abort)\b", prompt):
+            self.state.clear_pending_rollback(live.call_id)
+            message = "Rollback cancelled. The service is not changed."
+        elif re.search(r"\b(human|engineer|escalate|transfer|on-call|someone else)\b", prompt):
+            incident = next((item for item in await self.state.list_incidents() if item.status != "resolved"), None)
+            envelope = await dispatch_tool(
+                "escalate_to_human",
+                {"reason": "Caller requested human assistance", "incident_id": incident.id if incident else None,
+                 "summary": prompt[:300]},
+                ToolRuntime(self.state, self.gateway, live.call_id, live.caller_number, live.provider_call_sid),
+            )
+            message = "I have escalated this call to a human engineer."
+            if not envelope.ok:
+                message = "I could not complete the escalation. Please reply RESOLVE by SMS or try again."
+        elif re.search(r"\b(roll back|rollback|fix|restore)\b", prompt) and not pending:
+            named = [name for name in service_names if name in prompt or service_spoken_form(name).lower() in prompt]
+            target = named[0] if len(named) == 1 else service_names[0] if len(service_names) == 1 else None
+            if target:
+                await dispatch_tool(
+                    "rollback_service", {"service_name": target, "confirmed": False},
+                    ToolRuntime(self.state, self.gateway, live.call_id, live.caller_number, live.provider_call_sid),
+                )
+                message = f"I can roll back {service_spoken_form(target)}. Press 1 to confirm or 2 to cancel."
+            else:
+                message = "Please name the degraded service you want me to restore."
+        elif re.search(r"\b(status|down|failing|outage|health|incident)\b", prompt) or any(
+            name in prompt or service_spoken_form(name).lower() in prompt for name in SERVICE_SEEDS
+        ):
+            incidents = [item for item in await self.state.list_incidents() if item.status != "resolved"]
+            if degraded:
+                details = [
+                    f"{service_spoken_form(item.service_name)} is {item.status}, with {item.error_rate * 100:.1f} percent errors and {item.latency_ms} milliseconds latency"
+                    for item in degraded[:3]
+                ]
+                ids = [item.id for item in incidents[:3]]
+                message = "; ".join(details) + (f". Open incidents: {', '.join(ids)}." if ids else ".")
+            else:
+                message = "All services are healthy. There are no open service issues."
+        else:
+            names = ", ".join(service_spoken_form(name) for name in service_names) or "none"
+            health = f"Degraded services: {names}." if degraded else "All services are healthy."
+            message = f"{health} You can ask for service status, ask for a human engineer, or reply STATUS or RESOLVE by SMS."
+
+        message = sanitize_spoken(message)
+        logger.info(
+            "Deterministic voice fallback",
+            extra={"call_sid": live.provider_call_sid, "fallback": True, "reason": reason},
+        )
+        await self._send_fallback(turn, message)
 
     @staticmethod
     def _log_llm_failure(
@@ -666,6 +739,18 @@ class VoiceAgent:
                     "none" if delay is None else f"{delay:.3f}s",
                 )
                 raise
+            except Exception:
+                if fallback_model and not fallback_used:
+                    fallback_used = True
+                    model = fallback_model
+                    logger.warning(
+                        "Primary model failed for turn %s; retrying on fallback model %s",
+                        turn.turn_id,
+                        fallback_model,
+                        exc_info=True,
+                    )
+                    continue
+                raise
 
     async def _stream_completion(
         self,
@@ -901,6 +986,7 @@ class VoiceAgent:
     async def _send_fallback(self, turn: ActiveTurn, message: str = FALLBACK_MESSAGE) -> None:
         if turn.last_sent or turn.finished:
             return
+        message = sanitize_spoken(message)
         await self._emit_agent_sentence(turn, message, last=True)
         self._commit_turn(turn, assistant_final=message)
 

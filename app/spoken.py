@@ -85,6 +85,12 @@ def sanitize_spoken(text: str) -> str:
             flags=re.I,
         )
 
+    cleaned = re.sub(r"\bv(\d+(?:\.\d+)+)\b", lambda m: "version " + m.group(1).replace(".", " point "), cleaned)
+    cleaned = re.sub(r"(?<=\d),(?=\d{3}\b)", "", cleaned)
+    cleaned = re.sub(r"\b(\d+(?:\.\d+)?)\s*ms\b", r"\1 milliseconds", cleaned, flags=re.I)
+    cleaned = re.sub(r"\b(\d+(?:\.\d+)?)\s*s\b", r"\1 seconds", cleaned, flags=re.I)
+    cleaned = re.sub(r"\b(\d+(?:\.\d+)?)%", r"\1 percent", cleaned)
+
     sev_words = {"1": "one", "2": "two", "3": "three", "4": "four"}
     cleaned = re.sub(
         r"\bSEV[- ]?([1-4])\b",
@@ -103,10 +109,9 @@ def sanitize_spoken(text: str) -> str:
         lambda m: f"P {_number_to_words(m.group(1))}",
         cleaned,
     )
-    cleaned = re.sub(r"\bms\b", "milliseconds", cleaned)
-    cleaned = cleaned.replace("%", " percent")
     cleaned = cleaned.replace("&", " and ")
-    cleaned = re.sub(r"\b([A-Z]{2,5})\b", lambda m: " ".join(m.group(1)), cleaned)
+    acronyms = r"API|CDN|SQL|SMS|HTTP|DNS|CPU|SLA|P99|DB|TTS|STT"
+    cleaned = re.sub(rf"\b({acronyms})\b", lambda m: " ".join(m.group(1)), cleaned)
 
     cleaned = re.sub(r"(?<=\w)-(?=\w)", " ", cleaned)
     cleaned = cleaned.replace("_", " ")

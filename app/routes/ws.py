@@ -30,7 +30,7 @@ from app.models import (
     TranscriptChunkData,
 )
 from app.simulator import record_caller_memory
-from app.spoken import service_spoken_form
+from app.spoken import sanitize_spoken, service_spoken_form
 from app.state import AppState, LiveCall
 from app.tools import ToolRuntime, dispatch_tool
 from app.twilio_client import (
@@ -201,6 +201,7 @@ def create_router(
 
         async def _speak_app_message(text: str) -> None:
             assert live is not None
+            text = sanitize_spoken(text)
             try:
                 await sink.send_text(text, last=True)
             except Exception:
@@ -408,7 +409,8 @@ def create_router(
 
                 await agent.cancel(live, "max_duration")
                 try:
-                    await sink.send_text(MAX_DURATION_MESSAGE, last=True)
+                    duration_message = sanitize_spoken(MAX_DURATION_MESSAGE)
+                    await sink.send_text(duration_message, last=True)
                 except Exception:
                     logger.info("Could not send max-duration speech for %s", live.provider_call_sid)
                 try:
@@ -418,7 +420,7 @@ def create_router(
                             call_id=live.call_id,
                             turn_id=closing_turn_id,
                             role="agent",
-                            text=MAX_DURATION_MESSAGE,
+                            text=duration_message,
                             final=True,
                             interrupted=False,
                         ),
