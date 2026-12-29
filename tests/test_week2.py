@@ -10,6 +10,16 @@ import time
 
 import httpx
 import pytest
+from conftest import (
+    FakeLLM,
+    content_script,
+    make_guardrails,
+    prompt_frame,
+    receive_voice_reply,
+    recv_json_until,
+    setup_frame,
+    tool_call_script,
+)
 from openai import BadRequestError, RateLimitError
 
 from app.config import GuardrailSettings
@@ -25,16 +35,6 @@ from app.state import AppState
 from app.tools import ToolRuntime, dispatch_tool
 from app.twilio_client import MockTwilioGateway
 from app.voice_agent import LLMToolCallDelta
-from conftest import (
-    FakeLLM,
-    content_script,
-    make_guardrails,
-    prompt_frame,
-    receive_voice_reply,
-    recv_json_until,
-    setup_frame,
-    tool_call_script,
-)
 
 ISSUE_URL_TEMPLATE = "https://github.com/acme/signalroom/issues/{number}"
 

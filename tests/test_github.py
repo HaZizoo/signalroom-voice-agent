@@ -8,13 +8,13 @@ import sqlite3
 
 import httpx
 import pytest
+from conftest import make_settings
 
 from app.config import GuardrailSettings
 from app.db import GitHubIssuesClient, normalize_caller_number
 from app.state import AppState
 from app.tools import ToolRuntime, dispatch_tool
 from app.twilio_client import MockTwilioGateway
-from conftest import make_settings
 
 ISSUE_URL = "https://github.com/acme/signalroom/issues/12"
 

@@ -6,7 +6,6 @@ import asyncio
 import logging
 import re
 import uuid
-from typing import Any
 
 from app.clock import utcnow
 from app.db import normalize_caller_number

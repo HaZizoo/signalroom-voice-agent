@@ -11,8 +11,9 @@ import os
 import re
 import tempfile
 import uuid
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import pytest
 
@@ -35,7 +36,6 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from app.config import GuardrailSettings, Settings  # noqa: E402
 from app.main import create_app  # noqa: E402
-from app.models import FALLBACK_MESSAGE, MAX_DURATION_MESSAGE  # noqa: E402
 from app.twilio_client import MockTwilioGateway, TwilioGatewayError  # noqa: E402
 from app.voice_agent import LLMTextDelta, LLMToolCallDelta  # noqa: E402
 

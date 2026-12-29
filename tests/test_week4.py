@@ -7,10 +7,6 @@ import time
 
 import httpx
 import pytest
-from openai import BadRequestError, RateLimitError
-
-from app.models import ACK_DIAGNOSTIC, ACK_INCIDENT
-from app.voice_agent import OpenAILLMClient
 from conftest import (
     FakeLLM,
     content_script,
@@ -22,6 +18,10 @@ from conftest import (
     setup_frame,
     tool_call_script,
 )
+from openai import BadRequestError, RateLimitError
+
+from app.models import ACK_DIAGNOSTIC, ACK_INCIDENT
+from app.voice_agent import OpenAILLMClient
 
 
 def _rate_limited(message: str, *, retry_after_header: str | None = None):

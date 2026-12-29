@@ -158,7 +158,7 @@ class ToolEnvelope(StrictOutput):
     error: ToolError | None = None
 
     @model_validator(mode="after")
-    def _check_envelope(self) -> "ToolEnvelope":
+    def _check_envelope(self) -> ToolEnvelope:
         if self.ok:
             if self.result is None or self.error is not None:
                 raise ValueError("A successful tool envelope needs result and no error.")
@@ -391,7 +391,7 @@ class ToolCompletedData(StrictOutput):
     duration_ms: int = Field(ge=0)
 
     @model_validator(mode="after")
-    def _check_exactly_one(self) -> "ToolCompletedData":
+    def _check_exactly_one(self) -> ToolCompletedData:
         if (self.result is None) == (self.error is None):
             raise ValueError("Exactly one of result and error must be non-null.")
         if self.ok != (self.result is not None):

@@ -2,11 +2,6 @@
 
 from __future__ import annotations
 
-from app.models import (
-    ACK_DIAGNOSTIC,
-    FALLBACK_TIMEOUT_MESSAGE,
-    MAX_DURATION_MESSAGE,
-)
 from conftest import (
     FailingGateway,
     FakeLLM,
@@ -18,6 +13,12 @@ from conftest import (
     setup_frame,
     slow_script,
     tool_call_script,
+)
+
+from app.models import (
+    ACK_DIAGNOSTIC,
+    FALLBACK_TIMEOUT_MESSAGE,
+    MAX_DURATION_MESSAGE,
 )
 
 

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+from conftest import FakeLLM, make_guardrails, make_settings
 from fastapi.testclient import TestClient
 
 from app.main import create_app
 from app.twilio_client import MockTwilioGateway
-from conftest import FakeLLM, make_guardrails, make_settings
 
 
 def _services(client: TestClient) -> dict[str, dict[str, object]]:

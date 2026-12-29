@@ -5,9 +5,6 @@ from __future__ import annotations
 import threading
 
 import httpx
-from openai import BadRequestError
-
-from app.models import ACK_DIAGNOSTIC, ACK_INCIDENT, FALLBACK_MESSAGE
 from conftest import (
     MOCK_PROMPT,
     MOCK_SMS_SID_RE,
@@ -21,6 +18,9 @@ from conftest import (
     setup_frame,
     tool_call_script,
 )
+from openai import BadRequestError
+
+from app.models import ACK_DIAGNOSTIC, ACK_INCIDENT
 
 
 def test_voice_tool_call_ack_streams_response_and_broadcasts_events(client_factory):

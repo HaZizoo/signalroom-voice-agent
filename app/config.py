@@ -220,7 +220,7 @@ class Settings(BaseSettings):
         return ",".join(prefixes)
 
     @model_validator(mode="after")
-    def _validate_twilio_requirements(self) -> "Settings":
+    def _validate_twilio_requirements(self) -> Settings:
         if "twilio_validate_signatures" not in self.model_fields_set:
             self.twilio_validate_signatures = not self.twilio_mock_mode
         if self.twilio_mock_mode:

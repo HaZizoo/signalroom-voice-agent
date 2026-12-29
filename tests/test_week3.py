@@ -11,14 +11,6 @@ from datetime import datetime
 
 import httpx
 import pytest
-from twilio.request_validator import RequestValidator
-
-from app.config import GuardrailSettings
-from app.db import GitHubIssuesClient
-from app.models import ACK_MIXED, WELCOME_GREETING
-from app.state import AppState
-from app.tools import ToolRuntime, dispatch_tool
-from app.twilio_client import MockTwilioGateway
 from conftest import (
     FakeLLM,
     content_script,
@@ -31,6 +23,14 @@ from conftest import (
     setup_frame,
     tool_call_script,
 )
+from twilio.request_validator import RequestValidator
+
+from app.config import GuardrailSettings
+from app.db import GitHubIssuesClient
+from app.models import ACK_MIXED, WELCOME_GREETING
+from app.state import AppState
+from app.tools import ToolRuntime, dispatch_tool
+from app.twilio_client import MockTwilioGateway
 
 AUTH_TOKEN = "test-auth-token"
 ISSUE_URL = "https://github.com/acme/signalroom/issues/12"

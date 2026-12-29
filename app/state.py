@@ -27,8 +27,8 @@ from app.models import (
     SnapshotData,
 )
 from app.repositories import (
-    CallRepository,
     CallerMemoryRepository,
+    CallRepository,
     Database,
     EscalationRepository,
     IncidentRepository,

@@ -5,20 +5,18 @@ from __future__ import annotations
 import time
 import xml.etree.ElementTree as ET
 
-from fastapi.testclient import TestClient
-
-from app.models import WELCOME_GREETING
 from conftest import (
     MOCK_CALL_SID_RE,
     MOCK_PROMPT,
     FakeLLM,
     content_script,
     dashboard_next_call_status,
-    make_guardrails,
     make_settings,
-    tool_call_script,
     setup_frame,  # noqa: F401  (kept for symmetry with voice tests)
+    tool_call_script,
 )
+
+from app.models import WELCOME_GREETING
 
 
 def test_health_and_localhost_cors(client_factory):

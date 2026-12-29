@@ -7,6 +7,7 @@ import logging
 from pathlib import Path
 
 import pytest
+from conftest import MOCK_SMS_SID_RE, FailingGateway
 
 from app.config import GuardrailSettings
 from app.models import (
@@ -17,7 +18,6 @@ from app.models import (
 from app.state import AppState
 from app.tools import KNOWN_SERVICE_NAMES, ToolRuntime, dispatch_tool
 from app.twilio_client import MockTwilioGateway
-from conftest import FailingGateway, MOCK_SMS_SID_RE
 
 EXPECTED_FIXTURES = {
     "checkout-api": ("healthy", 214, 0.004),

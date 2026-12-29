@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import xml.etree.ElementTree as ET
 
+from conftest import make_settings
+
 from app.services_registry import SERVICE_SEEDS, SPOKEN_SERVICE_NAMES, spoken_service_name
 from app.twilio_client import build_twiml
-from conftest import make_settings
 
 
 def _relay_attrs(settings) -> dict[str, str]:

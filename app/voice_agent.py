@@ -20,17 +20,11 @@ from app.db import CallerMemory
 from app.llm_client import (
     LLMClient,
     LLMStreamItem,
-    LLMToolCallDelta,
     LLMTextDelta,
+    LLMToolCallDelta,
     OpenAILLMClient,
     collect_stream,
     rate_limit_retry_after,
-)
-from app.spoken import (
-    collapse_repeated_text,
-    sanitize_spoken,
-    service_spoken_form,
-    split_spoken_sentences,
 )
 from app.models import (
     ACK_DIAGNOSTIC,
@@ -40,12 +34,17 @@ from app.models import (
     FALLBACK_MESSAGE,
     FALLBACK_TIMEOUT_MESSAGE,
     FALLBACK_TOOL_MESSAGE,
-    MAX_DURATION_MESSAGE,
     ToolCompletedData,
     ToolEnvelope,
     ToolError,
     ToolStartedData,
     TranscriptChunkData,
+)
+from app.spoken import (
+    collapse_repeated_text,
+    sanitize_spoken,
+    service_spoken_form,
+    split_spoken_sentences,
 )
 from app.state import AppState, LiveCall, iso_z, utcnow
 from app.tools import (
