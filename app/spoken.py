@@ -20,6 +20,8 @@ def service_spoken_form(service_name: str, *, capitalize: bool = False) -> str:
 
 _EMOJI_RE = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\uFE0F\u200D\u20E3]+")
 _SENTENCE_END_RE = re.compile(r"[.!?]+(?=\s|$)")
+# Unicode-aware \w keeps non-ASCII Latin letters (ä/ö/ü/ß, á/é/í/ó/ú/ñ) intact.
+_DISALLOWED_SPOKEN_RE = re.compile(r"[^\w\s.,?!'’]", re.UNICODE)
 
 _ONES = {
     0: "zero", 1: "one", 2: "two", 3: "three", 4: "four", 5: "five", 6: "six",
@@ -118,7 +120,7 @@ def sanitize_spoken(text: str) -> str:
     cleaned = cleaned.replace("/", " slash ")
     cleaned = re.sub(r"[\[\]{}()<>\"“”]", " ", cleaned)
     cleaned = cleaned.replace(":", ",").replace(";", ",")
-    cleaned = re.sub(r"[^\w\s.,?!'’]", " ", cleaned)
+    cleaned = _DISALLOWED_SPOKEN_RE.sub(" ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     cleaned = re.sub(r"\s+([,.?!])", r"\1", cleaned)
     cleaned = re.sub(r"\.{2,}", ".", cleaned)

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { BrowserCallCard } from './components/BrowserCallCard';
 import { ChaosSwitchPanel } from './components/ChaosSwitchPanel';
 import { Header } from './components/Header';
 import { IncidentPanel } from './components/IncidentPanel';
@@ -9,12 +10,13 @@ import {
   addReceivedSms,
   addSms,
   applyCallReconnected,
+  applyLanguageChanged,
   applyToolCompleted,
   applyToolStarted,
   applyTranscript,
   finalizeCallTranscript,
+  hydrateCalls,
   hydrateSmsLog,
-  sortCalls,
   sortIncidents,
   upsertCall,
   upsertIncident,
@@ -58,7 +60,7 @@ export default function App() {
   const handleEvent = useCallback((event: DashboardEvent) => {
     switch (event.type) {
       case 'snapshot': {
-        setCalls(sortCalls(event.data.calls ?? []));
+        setCalls(hydrateCalls(event.data.calls));
         setIncidents(sortIncidents(event.data.incidents ?? []));
         if (Array.isArray(event.data.services)) {
           setServices(event.data.services);
@@ -85,6 +87,9 @@ export default function App() {
         if (event.data.status === 'completed' || event.data.status === 'failed') {
           setTranscript((previous) => finalizeCallTranscript(previous, event.data.id));
         }
+        break;
+      case 'call.language_changed':
+        setCalls((previous) => applyLanguageChanged(previous, event.data));
         break;
       case 'call.reconnected': {
         const reconnected = event.data;
@@ -175,7 +180,7 @@ export default function App() {
         setIncidents(sortIncidents(incidentsResult.value.incidents ?? []));
       }
       if (callsResult.status === 'fulfilled') {
-        setCalls(sortCalls(callsResult.value.calls ?? []));
+        setCalls(hydrateCalls(callsResult.value.calls));
       }
       if (servicesResult.status === 'fulfilled') {
         setServices(servicesResult.value.services ?? []);
@@ -234,6 +239,7 @@ export default function App() {
 
       <main className="mx-auto grid max-w-[1600px] grid-cols-1 gap-4 px-4 py-4 sm:px-6 lg:h-[calc(100vh-4.5rem)] lg:grid-cols-12 lg:overflow-hidden">
         <div className="flex min-h-0 min-w-0 flex-col gap-4 lg:col-span-3 lg:overflow-y-auto lg:pr-1">
+          <BrowserCallCard apiBaseUrl={API_BASE_URL} />
           <ChaosSwitchPanel
             apiBaseUrl={API_BASE_URL}
             services={services}

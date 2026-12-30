@@ -134,7 +134,8 @@ def test_voice_tool_call_ack_streams_response_and_broadcasts_events(client_facto
     assert '"status":"healthy"' in tool_messages[0]["content"]
     system_prompt = second_messages[0]["content"]
     assert "auth-api" in system_prompt
-    assert "+15550100001" in system_prompt
+    assert "+15550100001" not in system_prompt
+    assert "caller_" in system_prompt
     assert "SPOKEN REPLY FORMAT" in system_prompt
     assert "TOOL ARGUMENT FORMAT" in system_prompt
     assert "3,120 ms" in system_prompt

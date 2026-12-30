@@ -28,6 +28,10 @@ os.environ["TWILIO_AUTH_TOKEN"] = ""
 os.environ["TWILIO_PHONE_NUMBER"] = ""
 os.environ["PUBLIC_DOMAIN"] = "test.example.com"
 os.environ["TWILIO_MOCK_MODE"] = "true"
+os.environ["TWILIO_API_KEY_SID"] = ""
+os.environ["TWILIO_API_KEY_SECRET"] = ""
+os.environ["TWILIO_TWIML_APP_SID"] = ""
+os.environ["DEMO_ACCESS_TOKEN"] = ""
 os.environ["GITHUB_TOKEN"] = ""
 os.environ["GITHUB_REPO"] = ""
 os.environ["SIGNALROOM_DB_PATH"] = str(_IMPORT_DB)
@@ -222,6 +226,11 @@ def make_settings(**overrides: Any) -> Settings:
         "twilio_account_sid": "",
         "twilio_auth_token": "",
         "twilio_phone_number": "",
+        "twilio_api_key_sid": "",
+        "twilio_api_key_secret": "",
+        "twilio_twiml_app_sid": "",
+        "voice_token_ttl_seconds": 900,
+        "demo_access_token": "",
         "public_domain": "test.example.com",
         "twilio_mock_mode": True,
         "github_token": "",

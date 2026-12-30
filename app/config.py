@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import re
+from typing import Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from app.languages import DEFAULT_LANGUAGE_HINTS, parse_language_hints
 
 E164_PATTERN = re.compile(r"^\+[1-9][0-9]{7,14}$")
 DOMAIN_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
@@ -64,12 +67,19 @@ class Settings(BaseSettings):
     twilio_account_sid: str = ""
     twilio_auth_token: SecretStr = SecretStr("")
     twilio_phone_number: str = ""
+    # Optional browser-calling credentials (Twilio API Key + TwiML App).
+    twilio_api_key_sid: str = ""
+    twilio_api_key_secret: SecretStr = SecretStr("")
+    twilio_twiml_app_sid: str = ""
+    voice_token_ttl_seconds: int = Field(default=900, gt=0, le=86400)
     public_domain: str = Field(min_length=1)
     public_base_url: str = ""
     twilio_mock_mode: bool = True
     cors_origins: str = "http://localhost:5173,http://127.0.0.1:5173"
     github_token: SecretStr = SecretStr("")
     github_repo: str = ""
+    # Optional HMAC salt for opaque caller handles sent to the LLM. Blank uses the dev fallback.
+    caller_hash_salt: str = ""
 
     # ConversationRelay tuning (Deepgram Flux transcription, ElevenLabs v4 Turbo TTS)
     twilio_transcription_provider: str = DEFAULT_TRANSCRIPTION_PROVIDER
@@ -81,6 +91,8 @@ class Settings(BaseSettings):
     twilio_interrupt_sensitivity: str = DEFAULT_INTERRUPT_SENSITIVITY
     twilio_ignore_backchannel: bool = DEFAULT_IGNORE_BACKCHANNEL
     twilio_speech_hints: str = DEFAULT_SPEECH_HINTS
+    conversation_relay_multilingual: bool = True
+    conversation_relay_language_hints: str = DEFAULT_LANGUAGE_HINTS
     twilio_validate_signatures: bool = True
     escalation_phone_number: str = ""
     # Outbound anti-fraud controls. Empty token/prefix defaults keep the open demo behavior.
@@ -108,6 +120,28 @@ class Settings(BaseSettings):
     @property
     def demo_token_enabled(self) -> bool:
         return bool(self.demo_access_token.get_secret_value().strip())
+
+    @property
+    def twilio_api_key_secret_value(self) -> str:
+        return self.twilio_api_key_secret.get_secret_value().strip()
+
+    @property
+    def browser_calling_configured(self) -> bool:
+        """True only when live mode has every credential needed to mint a Voice JWT."""
+
+        return bool(
+            not self.twilio_mock_mode
+            and self.twilio_account_sid.strip()
+            and self.twilio_api_key_sid.strip()
+            and self.twilio_api_key_secret_value
+            and self.twilio_twiml_app_sid.strip()
+        )
+
+    @property
+    def voice_token_mode(self) -> Literal["live", "mock", "unconfigured"]:
+        if self.twilio_mock_mode:
+            return "mock"
+        return "live" if self.browser_calling_configured else "unconfigured"
 
     @property
     def github_configured(self) -> bool:
@@ -180,6 +214,11 @@ class Settings(BaseSettings):
         if not value.strip():
             raise ValueError("Twilio ConversationRelay tuning values must not be empty.")
         return value.strip()
+
+    @field_validator("conversation_relay_language_hints")
+    @classmethod
+    def _validate_language_hints(cls, value: str) -> str:
+        return ",".join(parse_language_hints(value))
 
     @field_validator("twilio_eot_threshold")
     @classmethod

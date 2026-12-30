@@ -1,4 +1,5 @@
 import type {
+  CallLanguageChanged,
   CallRecord,
   CallReconnected,
   Incident,
@@ -32,6 +33,48 @@ function timeValue(value: string): number {
 
 export function sortCalls(calls: CallRecord[]): CallRecord[] {
   return [...calls].sort((a, b) => timeValue(b.started_at) - timeValue(a.started_at));
+}
+
+const DEFAULT_LANGUAGE = 'en-US';
+
+export function normalizeLanguage(value: unknown): string {
+  if (typeof value !== 'string') return DEFAULT_LANGUAGE;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : DEFAULT_LANGUAGE;
+}
+
+/** Hydrate snapshot/API calls, defaulting a missing active language to en-US. */
+export function hydrateCalls(
+  calls: readonly CallRecord[] | null | undefined,
+): CallRecord[] {
+  if (!Array.isArray(calls)) return [];
+  return sortCalls(
+    calls
+      .filter((call): call is CallRecord => Boolean(call) && typeof call === 'object')
+      .map((call) => ({
+        ...call,
+        language: normalizeLanguage(call.language),
+      })),
+  );
+}
+
+/** Apply call.language_changed to the matching call, leaving others untouched. */
+export function applyLanguageChanged(
+  calls: CallRecord[],
+  change: CallLanguageChanged,
+): CallRecord[] {
+  let changed = false;
+  const updated = calls.map((call) => {
+    if (call.provider_call_sid !== change.call_sid && call.id !== change.call_sid) {
+      return call;
+    }
+    changed = true;
+    return {
+      ...call,
+      language: normalizeLanguage(change.language),
+    };
+  });
+  return changed ? updated : calls;
 }
 
 export function sortIncidents(incidents: Incident[]): Incident[] {

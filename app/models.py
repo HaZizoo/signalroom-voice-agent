@@ -8,11 +8,15 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.languages import DEFAULT_LANGUAGE, LANGUAGE_TAG_PATTERN
+
 # ---------------------------------------------------------------------------
 # Shared constraints and enums
 # ---------------------------------------------------------------------------
 
 E164_PATTERN = r"^\+[1-9][0-9]{7,14}$"
+# SMS log entries may target a browser Voice SDK identity (never dialed over PSTN).
+SMS_DESTINATION_PATTERN = r"^(?:\+[1-9][0-9]{7,14}|client:[A-Za-z0-9_-]{1,58})$"
 SERVICE_NAME_PATTERN = r"^[a-z0-9][a-z0-9-]{1,62}$"
 INCIDENT_ID_PATTERN = r"^INC-[0-9]{3,}$"
 
@@ -102,6 +106,7 @@ class CallRecord(StrictOutput):
     ended_at: datetime | None = None
     returning_caller: bool = False
     prior_call_count: int = Field(default=0, ge=0)
+    language: str = Field(default=DEFAULT_LANGUAGE, pattern=LANGUAGE_TAG_PATTERN)
 
 
 class OutboundCallRequest(StrictInput):
@@ -132,6 +137,15 @@ class ErrorDetail(StrictOutput):
 
 class OutboundCallResponse(StrictOutput):
     call: CallRecord
+
+
+class VoiceTokenResponse(StrictOutput):
+    enabled: bool
+    mode: Literal["live", "mock", "unconfigured"]
+    token: str | None
+    identity: str = Field(min_length=1, max_length=64)
+    expires_in: int | None = Field(default=None, gt=0)
+    reason: str | None = None
 
 
 class IncidentListResponse(StrictOutput):
@@ -217,7 +231,9 @@ class RollbackServiceResult(StrictOutput):
 
 
 class SendSmsSummaryArgs(StrictInput):
-    to_number: str = Field(pattern=E164_PATTERN)
+    # Legacy/optional only: the server resolves the real destination from the call session.
+    # Deliberately unconstrained so a model placeholder can be ignored rather than fail the call.
+    to_number: str | None = Field(default=None, max_length=64)
     incident_id: str = Field(pattern=INCIDENT_ID_PATTERN)
     message: str = Field(min_length=1, max_length=320)
 
@@ -328,6 +344,13 @@ class RelayTextFrame(BaseModel):
     last: bool
 
 
+class RelayLanguageFrame(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    type: Literal["language"] = "language"
+    tts_language: str = Field(alias="ttsLanguage", min_length=2, max_length=35)
+
+
 class RelayEndFrame(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -342,6 +365,7 @@ DashboardEventType = Literal[
     "snapshot",
     "call.updated",
     "call.reconnected",
+    "call.language_changed",
     "transcript.chunk",
     "tool.started",
     "tool.completed",
@@ -351,6 +375,12 @@ DashboardEventType = Literal[
     "service.updated",
     "escalation.created",
 ]
+
+
+class CallLanguageChangedData(StrictOutput):
+    call_sid: str = Field(min_length=1)
+    language: str = Field(pattern=LANGUAGE_TAG_PATTERN)
+    previous_language: str = Field(pattern=LANGUAGE_TAG_PATTERN)
 
 
 class CallReconnectedData(StrictOutput):
@@ -402,7 +432,7 @@ class ToolCompletedData(StrictOutput):
 class SmsUpdatedData(StrictOutput):
     call_id: str
     incident_id: str = Field(pattern=INCIDENT_ID_PATTERN)
-    to_number: str = Field(pattern=E164_PATTERN)
+    to_number: str = Field(pattern=SMS_DESTINATION_PATTERN)
     message: str
     mode: Literal["twilio", "mock"]
     provider_message_sid: str

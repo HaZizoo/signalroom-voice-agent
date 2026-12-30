@@ -83,6 +83,7 @@ def create_app(
         llm=llm_client,
         guardrails=guardrails,
         fallback_model=settings.llm_fallback_model or None,
+        caller_hash_salt=settings.caller_hash_salt,
     )
 
     @asynccontextmanager

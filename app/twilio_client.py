@@ -26,16 +26,24 @@ from app.config import (
     GuardrailSettings,
     Settings,
 )
+from app.languages import (
+    DEFAULT_LANGUAGE,
+    DEFAULT_LANGUAGE_HINTS,
+    normalize_language_tag,
+    parse_language_hints,
+)
 from app.models import (
     WELCOME_GREETING,
     RelayDtmf,
     RelayEndFrame,
     RelayIgnored,
     RelayInterrupt,
+    RelayLanguageFrame,
     RelayPrompt,
     RelaySetup,
     RelayTextFrame,
 )
+from app.pii import mask_phone_for_log, redact_phone_numbers
 
 logger = logging.getLogger(__name__)
 
@@ -74,12 +82,17 @@ class MockTwilioGateway:
 
     async def place_call(self, to_number: str) -> ProviderCall:
         sid = _mock_sid("CA")
-        logger.info("MOCK outbound call to %s (sid=%s)", to_number, sid)
+        logger.info("MOCK outbound call to %s (sid=%s)", mask_phone_for_log(to_number), sid)
         return ProviderCall(sid=sid)
 
     async def send_sms(self, to_number: str, body: str) -> ProviderMessage:
         sid = _mock_sid("SM")
-        logger.info("MOCK SMS to %s (sid=%s): %s", to_number, sid, body)
+        logger.info(
+            "MOCK SMS to %s (sid=%s): %s",
+            mask_phone_for_log(to_number),
+            sid,
+            redact_phone_numbers(body),
+        )
         return ProviderMessage(sid=sid)
 
 
@@ -150,6 +163,44 @@ def voice_ws_url(public_domain: str) -> str:
     return f"wss://{public_domain}/ws/voice"
 
 
+def _multilingual_languages(settings: Settings | None) -> list[str]:
+    """Configured multi-language codes, or empty when single-language mode applies."""
+
+    multilingual = (
+        settings.conversation_relay_multilingual if settings is not None else True
+    )
+    if not multilingual:
+        return []
+    transcription_provider = (
+        settings.twilio_transcription_provider
+        if settings is not None
+        else DEFAULT_TRANSCRIPTION_PROVIDER
+    )
+    tts_provider = (
+        settings.twilio_tts_provider if settings is not None else DEFAULT_TTS_PROVIDER
+    )
+    # ConversationRelay multilingual mode requires this provider pairing.
+    if transcription_provider.casefold() != "deepgram":
+        return []
+    if tts_provider.casefold() != "elevenlabs":
+        return []
+    hints = (
+        settings.conversation_relay_language_hints
+        if settings is not None
+        else DEFAULT_LANGUAGE_HINTS
+    )
+    try:
+        return parse_language_hints(hints)
+    except ValueError:
+        return []
+
+
+def configured_session_languages(settings: Settings | None) -> list[str]:
+    """Languages Twilio is configured to speak in the current session."""
+
+    return _multilingual_languages(settings) or [DEFAULT_LANGUAGE]
+
+
 def build_twiml(public_domain: str, settings: Settings | None = None) -> str:
     """Build the tuned ConversationRelay TwiML document for inbound and outbound calls."""
 
@@ -176,6 +227,7 @@ def build_twiml(public_domain: str, settings: Settings | None = None) -> str:
         else DEFAULT_IGNORE_BACKCHANNEL
     )
     speech_hints = settings.twilio_speech_hints if settings is not None else DEFAULT_SPEECH_HINTS
+    multilingual_languages = _multilingual_languages(settings)
 
     # Values stay raw here; the attribute renderer below escapes every value exactly once.
     ws_url = voice_ws_url(public_domain)
@@ -191,6 +243,13 @@ def build_twiml(public_domain: str, settings: Settings | None = None) -> str:
         ("interruptSensitivity", interrupt_sensitivity),
         ("ignoreBackchannel", "true" if ignore_backchannel else "false"),
     ]
+    if multilingual_languages:
+        attrs.extend(
+            [
+                ("transcriptionLanguage", "multi"),
+                ("ttsLanguage", "multi"),
+            ]
+        )
     if speech_hints.strip():
         attrs.append(("hints", speech_hints))
     attrs.extend(
@@ -201,16 +260,46 @@ def build_twiml(public_domain: str, settings: Settings | None = None) -> str:
             ("applicationReconnect", "true"),
         ]
     )
-    rendered = " ".join(
-        f'{name}="{html.escape(value, quote=True)}"' for name, value in attrs
+    rendered = _render_attrs(attrs)
+    if not multilingual_languages:
+        return (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            "<Response>\n"
+            "  <Connect>\n"
+            f"    <ConversationRelay {rendered} />\n"
+            "  </Connect>\n"
+            "</Response>\n"
+        )
+
+    language_lines = "\n".join(
+        "      <Language "
+        + _render_attrs(
+            [
+                ("code", code),
+                ("ttsProvider", tts_provider),
+                ("voice", tts_voice),
+                ("transcriptionProvider", transcription_provider),
+                ("speechModel", speech_model),
+            ]
+        )
+        + " />"
+        for code in multilingual_languages
     )
     return (
         '<?xml version="1.0" encoding="UTF-8"?>\n'
         "<Response>\n"
         "  <Connect>\n"
-        f"    <ConversationRelay {rendered} />\n"
+        f"    <ConversationRelay {rendered}>\n"
+        f"{language_lines}\n"
+        "    </ConversationRelay>\n"
         "  </Connect>\n"
         "</Response>\n"
+    )
+
+
+def _render_attrs(attrs: list[tuple[str, str]]) -> str:
+    return " ".join(
+        f'{name}="{html.escape(value, quote=True)}"' for name, value in attrs
     )
 
 
@@ -261,6 +350,12 @@ def encode_text(token: str, last: bool) -> dict[str, Any]:
     return RelayTextFrame(token=token, last=last).model_dump(mode="json")
 
 
+def encode_language(tts_language: str) -> dict[str, Any]:
+    return RelayLanguageFrame(
+        tts_language=normalize_language_tag(tts_language)
+    ).model_dump(mode="json", by_alias=True)
+
+
 def encode_end() -> dict[str, Any]:
     return RelayEndFrame().model_dump(mode="json")
 
@@ -269,6 +364,8 @@ class RelaySink(Protocol):
     """The only speech interface used by the voice agent."""
 
     async def send_text(self, token: str, last: bool) -> None: ...
+
+    async def send_language(self, tts_language: str) -> None: ...
 
     async def send_end(self) -> None: ...
 
@@ -282,6 +379,9 @@ class WebSocketRelaySink:
     async def send_text(self, token: str, last: bool) -> None:
         await self._websocket.send_json(encode_text(token, last))
 
+    async def send_language(self, tts_language: str) -> None:
+        await self._websocket.send_json(encode_language(tts_language))
+
     async def send_end(self) -> None:
         await self._websocket.send_json(encode_end())
 
@@ -294,6 +394,9 @@ class SimulatedRelaySink:
 
     async def send_text(self, token: str, last: bool) -> None:
         self.frames.append(encode_text(token, last))
+
+    async def send_language(self, tts_language: str) -> None:
+        self.frames.append(encode_language(tts_language))
 
     async def send_end(self) -> None:
         self.frames.append(encode_end())

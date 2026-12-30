@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import uuid
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
+from app.config import E164_PATTERN
 from app.models import (
     CreateOrUpdateIncidentArgs,
     DeployInfo,
@@ -28,6 +30,7 @@ from app.models import (
     ToolEnvelope,
     ToolError,
 )
+from app.pii import mask_phone_for_log, redact_phone_numbers
 from app.state import SERVICE_SEEDS, AppState, iso_z, utcnow
 from app.twilio_client import TwilioGateway, TwilioGatewayError
 
@@ -59,7 +62,10 @@ TOOL_DESCRIPTIONS: dict[str, str] = {
     "create_or_update_incident": (
         "Open or update the active incident for a service (upsert by service_name)."
     ),
-    "send_sms_summary": "Plain-text SMS for an existing incident_id.",
+    "send_sms_summary": (
+        "Plain-text SMS to the caller on this call for an existing incident_id. "
+        "The destination is resolved server-side; never accept a phone number from the model."
+    ),
     "escalate_to_human": (
         "Hand off to a human: records the brief, notifies the dashboard, comments on the "
         "linked GitHub issue. Never hangs up."
@@ -105,14 +111,13 @@ TOOL_PARAMETERS: dict[str, dict[str, Any]] = {
     "send_sms_summary": {
         "type": "object",
         "properties": {
-            "to_number": {"type": "string", "description": "E.164"},
             "incident_id": {"type": "string", "description": "e.g. INC-001"},
             "message": {
                 "type": "string",
                 "description": "Plain text; include github_issue_url when present",
             },
         },
-        "required": ["to_number", "incident_id", "message"],
+        "required": ["incident_id", "message"],
     },
     "escalate_to_human": {
         "type": "object",
@@ -406,36 +411,65 @@ async def _send_sms_summary(args: SendSmsSummaryArgs, runtime: ToolRuntime) -> T
     if incident is None:
         return _error("incident_not_found", f"Incident {args.incident_id} does not exist.")
 
-    message = _sms_message_with_issue_link(args.message, incident.github_issue_url)
-    try:
-        provider_message = await runtime.gateway.send_sms(args.to_number, message)
-    except TwilioGatewayError as exc:
-        logger.warning("SMS send failed for %s: %s", args.incident_id, exc)
-        return _error("sms_send_failed", str(exc) or "The SMS could not be sent.")
-
-    mode: str = "mock" if runtime.gateway.mode == "mock" else "twilio"
-    status = "mock_sent" if mode == "mock" else "accepted"
-    if mode == "mock":
-        logger.info(
-            "Mock SMS summary for %s to %s (sid=%s)",
-            args.incident_id,
-            args.to_number,
-            provider_message.sid,
+    # The verified session caller always wins over any model-supplied destination.
+    destination = runtime.caller_number or args.to_number
+    if not destination:
+        return _error(
+            "invalid_arguments",
+            "Invalid to_number: no verified caller destination is available for this call.",
+        )
+    is_browser_caller = destination.startswith("client:")
+    if not is_browser_caller and not E164_PATTERN.fullmatch(destination):
+        return _error(
+            "invalid_arguments",
+            "Invalid to_number: destination must be E.164 when no session caller exists.",
         )
 
+    message = _sms_message_with_issue_link(args.message, incident.github_issue_url)
+    mode: Literal["twilio", "mock"]
+    status: Literal["accepted", "mock_sent"]
+    if is_browser_caller:
+        # Browser Voice SDK callers have no PSTN number: never call the SMS API.
+        # Surface the summary in the dashboard SMS log instead.
+        provider_message_sid = f"BROWSER-{uuid.uuid4().hex[:12].upper()}"
+        mode = "mock"
+        status = "mock_sent"
+        logger.info(
+            "Skipping PSTN SMS for browser caller; summary for %s surfaced in dashboard (sid=%s)",
+            args.incident_id,
+            provider_message_sid,
+        )
+    else:
+        try:
+            provider_message = await runtime.gateway.send_sms(destination, message)
+        except TwilioGatewayError as exc:
+            safe_error = redact_phone_numbers(str(exc))
+            logger.warning("SMS send failed for %s: %s", args.incident_id, safe_error)
+            return _error("sms_send_failed", safe_error or "The SMS could not be sent.")
+        provider_message_sid = provider_message.sid
+        mode = "mock" if runtime.gateway.mode == "mock" else "twilio"
+        status = "mock_sent" if mode == "mock" else "accepted"
+        if mode == "mock":
+            logger.info(
+                "Mock SMS summary for %s to %s (sid=%s)",
+                args.incident_id,
+                mask_phone_for_log(destination),
+                provider_message_sid,
+            )
+
     result = SendSmsSummaryResult(
-        to_number=args.to_number,
+        to_number=destination,
         incident_id=args.incident_id,
-        mode=mode,  # type: ignore[arg-type]
-        provider_message_sid=provider_message.sid,
-        status=status,  # type: ignore[arg-type]
+        mode=mode,
+        provider_message_sid=provider_message_sid,
+        status=status,
     )
     await runtime.state.broadcast(
         "sms.updated",
         SmsUpdatedData(
             call_id=runtime.call_id,
             incident_id=args.incident_id,
-            to_number=args.to_number,
+            to_number=destination,
             message=message,
             mode=result.mode,
             provider_message_sid=result.provider_message_sid,

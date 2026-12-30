@@ -58,6 +58,7 @@ export interface CallRecord {
   ended_at: string | null;
   returning_caller?: boolean;
   prior_call_count?: number;
+  language?: string;
 }
 
 export interface HealthResponse {
@@ -128,6 +129,12 @@ export interface Escalation {
   created_at: string;
 }
 
+export interface CallLanguageChanged {
+  call_sid: string;
+  language: string;
+  previous_language: string;
+}
+
 export interface CallReconnected {
   call_id: string;
   provider_call_sid: string;
@@ -154,6 +161,7 @@ export type DashboardEvent =
   | { type: 'snapshot'; data: SnapshotData }
   | { type: 'call.updated'; data: CallRecord }
   | { type: 'call.reconnected'; data: CallReconnected }
+  | { type: 'call.language_changed'; data: CallLanguageChanged }
   | { type: 'transcript.chunk'; data: TranscriptChunk }
   | { type: 'tool.started'; data: ToolStarted }
   | { type: 'tool.completed'; data: ToolCompleted }

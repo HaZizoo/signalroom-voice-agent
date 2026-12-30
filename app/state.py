@@ -14,6 +14,7 @@ from typing import Any
 from app.clock import iso_z, parse_iso, utcnow
 from app.config import GuardrailSettings
 from app.db import CallerMemory, CallerProfile
+from app.languages import DEFAULT_LANGUAGE
 from app.models import (
     CallRecord,
     CreateOrUpdateIncidentArgs,
@@ -56,6 +57,11 @@ __all__ = [
 
 _MAX_SMS_LOG = 100
 
+# Lightweight abuse controls for minting browser Voice SDK tokens.
+_VOICE_TOKEN_WINDOW_SECONDS = 60.0
+_VOICE_TOKEN_PER_IP_LIMIT = 10
+_VOICE_TOKEN_GLOBAL_LIMIT = 60
+
 
 # ---------------------------------------------------------------------------
 # Live call sessions (in-memory, keyed by Twilio callSid)
@@ -78,6 +84,7 @@ class LiveCall:
     silence_closing: bool = False
     connection_generation: int = 0
     memory_recorded: bool = False
+    active_language: str = DEFAULT_LANGUAGE
 
     @property
     def call_id(self) -> str:
@@ -363,6 +370,27 @@ class AppState:
                 self._rate_buckets["__outbound_global__"].append(time.monotonic())
             return True, 0
 
+    async def check_voice_token_rate_limit(self, client_key: str) -> tuple[bool, int]:
+        """Per-IP and global sliding window for POST /api/voice/token."""
+
+        ip_key = f"__voice_token_ip__:{client_key or 'unknown'}"
+        global_key = "__voice_token_global__"
+        async with self._rate_lock:
+            allowed, retry_after = await self._check_window(
+                ip_key, _VOICE_TOKEN_PER_IP_LIMIT, _VOICE_TOKEN_WINDOW_SECONDS
+            )
+            if not allowed:
+                return False, retry_after
+            allowed, retry_after = await self._check_window(
+                global_key, _VOICE_TOKEN_GLOBAL_LIMIT, _VOICE_TOKEN_WINDOW_SECONDS
+            )
+            if not allowed:
+                return False, retry_after
+            now = time.monotonic()
+            self._rate_buckets[ip_key].append(now)
+            self._rate_buckets[global_key].append(now)
+            return True, 0
+
     async def outbound_calls_today(self) -> int:
         midnight = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
         return await self.calls.count_outbound_since(
@@ -385,6 +413,21 @@ class AppState:
 
     async def snapshot(self, *, twilio_mock_mode: bool) -> SnapshotData:
         calls = await self.list_calls(100)
+        live_languages = {
+            live.provider_call_sid: live.active_language
+            for live in await self.sessions.all()
+        }
+        if live_languages:
+            calls = [
+                call.model_copy(
+                    update={
+                        "language": live_languages.get(
+                            call.provider_call_sid, call.language
+                        )
+                    }
+                )
+                for call in calls
+            ]
         incidents = await self.list_incidents()
         services = await self.list_services()
         escalations = await self.list_escalations(100)

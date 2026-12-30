@@ -12,12 +12,15 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.clock import utcnow
 from app.config import GuardrailSettings, Settings
+from app.languages import normalize_language_tag
 from app.logging_config import call_sid_context
 from app.models import (
     MAX_DURATION_MESSAGE,
     SILENCE_CHECK_IN,
     SILENCE_HANGUP_MESSAGE,
+    CallLanguageChangedData,
     CallReconnectedData,
+    CallRecord,
     RelayDtmf,
     RelayIgnored,
     RelayInterrupt,
@@ -37,6 +40,7 @@ from app.twilio_client import (
     RelaySink,
     TwilioGateway,
     WebSocketRelaySink,
+    configured_session_languages,
     parse_relay_event,
     voice_ws_url,
 )
@@ -44,6 +48,10 @@ from app.twilio_security import is_valid_twilio_signature, signature_validation_
 from app.voice_agent import VoiceAgent
 
 logger = logging.getLogger(__name__)
+
+
+def _with_live_language(record: CallRecord, live: LiveCall) -> CallRecord:
+    return record.model_copy(update={"language": live.active_language})
 
 
 def create_router(
@@ -55,6 +63,7 @@ def create_router(
     agent: VoiceAgent,
 ) -> APIRouter:
     router = APIRouter()
+    session_languages = configured_session_languages(settings)
 
     @router.websocket("/ws/dashboard")
     async def dashboard_socket(websocket: WebSocket) -> None:
@@ -165,7 +174,7 @@ def create_router(
                 live.silence_closing = False
                 live.connection_generation += 1
                 socket_generation = live.connection_generation
-            await state.broadcast("call.updated", record)
+            await state.broadcast("call.updated", _with_live_language(record, live))
             if restored:
                 pending = state.get_pending_rollback(live.call_id)
                 logger.info(
@@ -376,7 +385,9 @@ def create_router(
                             "Could not persist caller memory for %s", live.provider_call_sid
                         )
                     if ended is not None:
-                        await state.broadcast("call.updated", ended)
+                        await state.broadcast(
+                            "call.updated", _with_live_language(ended, live)
+                        )
                 except Exception:
                     logger.exception(
                         "Could not persist silence close for %s", live.provider_call_sid
@@ -450,7 +461,9 @@ def create_router(
                     except Exception:
                         logger.exception("Could not persist caller memory for %s", live.provider_call_sid)
                     if ended is not None:
-                        await state.broadcast("call.updated", ended)
+                        await state.broadcast(
+                            "call.updated", _with_live_language(ended, live)
+                        )
                 except Exception:
                     logger.exception("Could not persist max-duration close for %s", live.provider_call_sid)
                 state.clear_pending_rollback(live.call_id)
@@ -491,6 +504,26 @@ def create_router(
                         )
                     continue
                 if isinstance(event, RelayPrompt):
+                    requested_language = normalize_language_tag(event.lang)
+                    if requested_language != live.active_language:
+                        previous_language = live.active_language
+                        live.active_language = requested_language
+                        if requested_language in session_languages:
+                            try:
+                                await sink.send_language(requested_language)
+                            except Exception:
+                                logger.info(
+                                    "Could not send language switch frame for %s",
+                                    live.provider_call_sid,
+                                )
+                        await state.broadcast(
+                            "call.language_changed",
+                            CallLanguageChangedData(
+                                call_sid=live.provider_call_sid,
+                                language=requested_language,
+                                previous_language=previous_language,
+                            ),
+                        )
                     if not event.last:
                         continue
                     text = event.voice_prompt.strip()
@@ -604,7 +637,9 @@ def create_router(
                                 await record_caller_memory(state, live)
                             except Exception:
                                 logger.exception("Could not persist caller memory for %s", live.provider_call_sid)
-                        await state.broadcast("call.updated", updated)
+                        await state.broadcast(
+                            "call.updated", _with_live_language(updated, live)
+                        )
                 except Exception:
                     logger.exception("Could not finalize call %s", live.provider_call_sid)
                 if server_error is not None:

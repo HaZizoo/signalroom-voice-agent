@@ -17,6 +17,7 @@ from openai import BadRequestError, RateLimitError
 
 from app.config import GuardrailSettings
 from app.db import CallerMemory
+from app.languages import language_display_name, normalize_language_tag
 from app.llm_client import (
     LLMClient,
     LLMStreamItem,
@@ -40,6 +41,7 @@ from app.models import (
     ToolStartedData,
     TranscriptChunkData,
 )
+from app.pii import redact_phone_numbers, tokenize_caller_id
 from app.spoken import (
     collapse_repeated_text,
     sanitize_spoken,
@@ -78,7 +80,8 @@ SHORT_RATE_LIMIT_WAIT_SECONDS = 1.0
 TOOL_FREE_SYSTEM_PROMPT = (
     "You are SignalRoom on a live phone call. Tool calls are disabled for this reply. "
     "Do not call any tools. Using the completed tool results, give one short plain-spoken "
-    "English sentence (20 words or fewer). No markdown, lists, URLs, emojis, or raw symbols. "
+    "sentence (20 words or fewer) in the caller's active language. "
+    "No markdown, lists, URLs, emojis, or raw symbols. "
     "Say API as A P I, SMS as S M S, SEV1 as severity one, INC-001 as incident one, "
     "ms as milliseconds, % as percent."
 )
@@ -133,14 +136,19 @@ class VoiceAgent:
         llm: LLMClient,
         guardrails: GuardrailSettings,
         fallback_model: str | None = None,
+        caller_hash_salt: str = "",
     ) -> None:
         self.state = state
         self.gateway = gateway
         self.llm = llm
         self.guardrails = guardrails
+        self._caller_hash_salt = caller_hash_salt
         self._configured_fallback_model = (
             fallback_model or getattr(llm, "fallback_model", "") or ""
         ).strip()
+
+    def _caller_handle(self, live: LiveCall) -> str:
+        return tokenize_caller_id(live.caller_number or "", self._caller_hash_salt)
 
     def _fallback_model(self) -> str:
         fallback = self._configured_fallback_model
@@ -458,13 +466,17 @@ class VoiceAgent:
         message = sanitize_spoken(message)
         logger.info(
             "Deterministic voice fallback",
-            extra={"call_sid": live.provider_call_sid, "fallback": True, "reason": reason},
+            extra={
+                "call_sid": live.provider_call_sid,
+                "caller_handle": self._caller_handle(live),
+                "fallback": True,
+                "reason": reason,
+            },
         )
         await self._send_fallback(turn, message)
 
-    @staticmethod
     def _log_llm_failure(
-        stage: str, turn: ActiveTurn, exc: BaseException, *, exc_info: bool = True
+        self, stage: str, turn: ActiveTurn, exc: BaseException, *, exc_info: bool = True
     ) -> None:
         status_code = getattr(exc, "status_code", None)
         if status_code is None:
@@ -477,8 +489,9 @@ class VoiceAgent:
             type(exc).__name__,
             status_code if status_code is not None else "none",
             getattr(exc, "code", None) or "none",
-            str(exc) or repr(exc),
+            redact_phone_numbers(str(exc) or repr(exc)),
             exc_info=exc_info,
+            extra={"caller_handle": self._caller_handle(turn.live)},
         )
 
     async def _recover_without_tools(self, turn: ActiveTurn) -> bool:
@@ -663,7 +676,7 @@ class VoiceAgent:
                 elif name == "send_sms_summary":
                     lines.append(
                         f"{label}: sent incident {result.get('incident_id')} "
-                        f"to {result.get('to_number')} status={result.get('status')}"
+                        f"status={result.get('status')}"
                     )
                 elif name == "rollback_service":
                     lines.append(
@@ -827,7 +840,7 @@ class VoiceAgent:
                     "type": "function",
                     "function": {
                         "name": tool_call.name,
-                        "arguments": tool_call.arguments,
+                        "arguments": _llm_safe_tool_arguments(tool_call.name, tool_call.arguments),
                     },
                 }
                 for tool_call in tool_calls
@@ -862,7 +875,7 @@ class VoiceAgent:
         tool_call: _ToolCall,
         runtime: ToolRuntime,
     ) -> ToolEnvelope:
-        arguments = _arguments_object(tool_call.arguments)
+        arguments = _effective_tool_arguments(tool_call.name, tool_call.arguments)
         started = time.perf_counter()
         await self.state.broadcast(
             "tool.started",
@@ -885,7 +898,7 @@ class VoiceAgent:
             )
         else:
             turn.tool_call_count += 1
-            envelope = await dispatch_tool(tool_call.name, tool_call.arguments, runtime)
+            envelope = await dispatch_tool(tool_call.name, arguments, runtime)
         duration_ms = max(0, int(round((time.perf_counter() - started) * 1000)))
 
         await self.state.broadcast(
@@ -952,7 +965,7 @@ class VoiceAgent:
         selected: list[str] = []
         seen: set[str] = set()
         for sentence in sentences:
-            key = re.sub(r"[^a-z0-9]+", " ", sentence.lower()).strip()
+            key = re.sub(r"[\W_]+", " ", sentence.lower()).strip()
             if not key or key in seen:
                 continue
             seen.add(key)
@@ -1016,21 +1029,33 @@ class VoiceAgent:
                 current = turn.live.history[turn.base_len]
                 if current.get("role") == "user":
                     request_text = str(current.get("content") or "")
-            system_content = f"{TOOL_FREE_SYSTEM_PROMPT}\n\nCompleted tool results:\n{compact_results}"
+            language_directive = _language_directive(turn.live.active_language)
+            system_content = redact_phone_numbers(
+                f"{TOOL_FREE_SYSTEM_PROMPT}\n{language_directive}\n\n"
+                f"Completed tool results:\n{compact_results}"
+            )
             return [
                 {"role": "system", "content": system_content},
-                {"role": "user", "content": request_text},
+                {"role": "user", "content": redact_phone_numbers(request_text)},
             ]
 
         system_prompt = await self._build_system_prompt(turn.live)
         messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
         for message in turn.live.history[: turn.base_len + 1]:
-            messages.append(copy.deepcopy(message))
+            messages.append(_redact_llm_message(copy.deepcopy(message)))
         for message in turn.working_messages:
-            messages.append(copy.deepcopy(message))
+            messages.append(_redact_llm_message(copy.deepcopy(message)))
         if tools_disabled:
             # Pre-tool recovery keeps caller memory and history; only tool calls are off.
-            messages.append({"role": "system", "content": TOOL_FREE_SYSTEM_PROMPT})
+            messages.append(
+                {
+                    "role": "system",
+                    "content": redact_phone_numbers(
+                        f"{TOOL_FREE_SYSTEM_PROMPT}\n"
+                        f"{_language_directive(turn.live.active_language)}"
+                    ),
+                }
+            )
         return messages
 
     async def _build_system_prompt(self, live: LiveCall) -> str:
@@ -1041,9 +1066,9 @@ class VoiceAgent:
             for incident in incidents[:5]
         ]
         incidents_text = "\n".join(lines) if lines else "None."
-        caller_number = live.caller_number or "unknown"
+        caller_handle = self._caller_handle(live)
         service_names = ", ".join(KNOWN_SERVICE_NAMES)
-        caller_memory = _format_caller_memory(live.caller_memory)
+        caller_memory = _format_caller_memory(live.caller_memory, caller_handle)
         services = await self.state.list_services()
         faulted_services = [service for service in services if service.status != "healthy"]
         if faulted_services:
@@ -1058,35 +1083,79 @@ class VoiceAgent:
         else:
             services_text = "All services are healthy."
 
-        return f"""You are SignalRoom, a calm voice incident and operations commander on a live phone call.
+        prompt = f"""You are SignalRoom, a calm voice incident and operations commander on a live phone call.
 
 SPOKEN REPLY FORMAT (read by TTS):
 - Max 2 short sentences (~20 words each). Final answer after a tool call is 1 sentence; the server already acknowledged.
-- Plain spoken English only: no markdown, lists, code, URLs, emojis, or raw symbols.
+- Plain spoken language only (use the caller's active language): no markdown, lists, code, URLs, emojis, or raw symbols.
 - Say API as A P I, SMS as S M S, SEV1 as severity one, P95 as P ninety five, INC-001 as incident one, ms as milliseconds, % as percent.
 - To use a tool, emit only the tool call with no spoken preamble.
 
-TOOL ARGUMENT FORMAT (stored, not read aloud):
-- Use compact engineering notation in arguments: 3,120 ms, 81.2%, v5.2, INC-001, SEV2, auth-api. Never write numbers, units, versions, or IDs as words.
+TOOL ARGUMENT FORMAT (stored, not read aloud, always English):
+- Use compact English engineering notation in arguments: 3,120 ms, 81.2%, v5.2, INC-001, SEV2, auth-api. Never write numbers, units, versions, or IDs as words.
+- Write every incident title and summary in English, and keep GitHub issues in English even when the caller speaks another language.
 
 TOOL RULES:
 - run_service_diagnostic: use for live health. Never invent status, latency, error rate, or deploy data.
 - Services (exact lowercase): {service_names}. If a name is unknown, say so briefly and offer a known service.
 - create_or_update_incident: open or update the service's active incident. Use only incident IDs from tools or Active incidents.
 - rollback_service: only for a faulted service. Call confirmed=false first, ask the caller to press 1 to confirm or 2 to cancel (or get spoken approval); call confirmed=true only after approval. After rollback, say the service is healthy.
-- send_sms_summary: only with an existing incident ID, when the caller asks you to text them, using plain text. Caller number: {caller_number}; ask for E.164 if unknown. Include the incident's github_issue_url exactly in the SMS text when present. Never speak a URL aloud.
+- send_sms_summary: only with an existing incident ID, when the caller asks you to text them, using plain text. The SMS destination is resolved automatically from this call session; never pass or invent a phone number. Include the incident's github_issue_url exactly in the SMS text when present. Never speak a URL aloud.
 - escalate_to_human: use when the caller asks for a human, is frustrated or angry, or asks for anything outside diagnostics, incidents, rollback, and SMS. Give a short reason, optional incident_id, and concise summary; then say a human will follow up. Hand off; never end the call yourself.
 - On a tool failure, explain briefly in one sentence; do not loop retries.
 - If CALLER MEMORY shows open incidents, greet the caller as returning and mention their open incident first.
 
+{_language_directive(live.active_language)}
+
 CONTEXT:
-Call: {live.call_id} ({live.direction}), caller: {caller_number}, now: {iso_z(utcnow())}
+Call: {live.call_id} ({live.direction}), caller_handle: {caller_handle}, now: {iso_z(utcnow())}
 {caller_memory}
 Live service states:
 {services_text}
 Active and recent incidents:
 {incidents_text}
 """
+        return redact_phone_numbers(prompt)
+
+
+def _redact_llm_message(message: dict[str, Any]) -> dict[str, Any]:
+    """Scrub accidental E.164 numbers from one LLM-bound message copy."""
+
+    content = message.get("content")
+    if isinstance(content, str):
+        message["content"] = redact_phone_numbers(content)
+    tool_calls = message.get("tool_calls")
+    if isinstance(tool_calls, list):
+        for call in tool_calls:
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function")
+            if not isinstance(function, dict):
+                continue
+            arguments = function.get("arguments")
+            if isinstance(arguments, str):
+                function["arguments"] = redact_phone_numbers(arguments)
+            elif isinstance(arguments, dict):
+                function["arguments"] = redact_phone_numbers(
+                    json.dumps(arguments, separators=(",", ":"))
+                )
+    return message
+
+
+def _effective_tool_arguments(name: str, raw: str | dict[str, Any] | Any) -> dict[str, Any]:
+    """Normalize tool arguments before execution; SMS destination is never model-controlled."""
+
+    arguments = _arguments_object(raw)
+    if name == "send_sms_summary":
+        arguments.pop("to_number", None)
+    return arguments
+
+
+def _llm_safe_tool_arguments(name: str, raw: str | dict[str, Any] | Any) -> str:
+    """Serialize tool arguments for LLM history without raw phone numbers."""
+
+    arguments = _effective_tool_arguments(name, raw)
+    return redact_phone_numbers(json.dumps(arguments, separators=(",", ":")))
 
 
 def _clip_text(value: str | None, limit: int) -> str:
@@ -1096,15 +1165,28 @@ def _clip_text(value: str | None, limit: int) -> str:
     return text[: limit - 1].rstrip() + "…"
 
 
-def _format_caller_memory(memory: CallerMemory | None) -> str:
+def _language_directive(active_language: str) -> str:
+    tag = normalize_language_tag(active_language)
+    name = language_display_name(tag)
+    return (
+        "CALLER LANGUAGE:\n"
+        f"- Active caller language: {name} ({tag}).\n"
+        f"- Reply to the caller naturally in {name} for every spoken response.\n"
+        "- Always keep tool parameters, incident titles and summaries, and GitHub issues in English. "
+        "Never translate service names, incident IDs, or tool argument values."
+    )
+
+
+def _format_caller_memory(memory: CallerMemory | None, caller_handle: str) -> str:
     if memory is None or memory.caller_number is None:
-        return "CALLER MEMORY:\n- No caller history."
+        return f"CALLER MEMORY:\n- caller_handle: {caller_handle}.\n- No caller history."
     if memory.prior_call_count <= 0 and not memory.open_incidents:
         return (
             "CALLER MEMORY:\n"
-            f"- First-time caller ({memory.caller_number}). No prior calls or open incidents."
+            f"- caller_handle: {caller_handle}.\n"
+            "- First-time caller. No prior calls or open incidents."
         )
-    lines = ["CALLER MEMORY:"]
+    lines = ["CALLER MEMORY:", f"- caller_handle: {caller_handle}."]
     if memory.prior_call_count > 0:
         lines.append(f"- Returning caller: yes. Prior calls: {memory.prior_call_count}.")
     else:

@@ -10,6 +10,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any
 
+from app.pii import redact_phone_numbers
+
 call_sid_context: contextvars.ContextVar[str | None] = contextvars.ContextVar(
     "signalroom_call_sid", default=None
 )
@@ -56,7 +58,7 @@ class JsonFormatter(logging.Formatter):
             .replace("+00:00", "Z"),
             "level": record.levelname,
             "logger": record.name,
-            "message": record.getMessage(),
+            "message": redact_phone_numbers(record.getMessage()),
         }
         call_sid = getattr(record, "call_sid", None) or call_sid_context.get()
         incident_id = getattr(record, "incident_id", None) or incident_id_context.get()
@@ -69,11 +71,11 @@ class JsonFormatter(logging.Formatter):
                 continue
             if key.startswith("_"):
                 continue
-            payload[key] = value
+            payload[key] = redact_phone_numbers(value) if isinstance(value, str) else value
         if record.exc_info:
-            payload["exc_info"] = self.formatException(record.exc_info)
+            payload["exc_info"] = redact_phone_numbers(self.formatException(record.exc_info))
         if record.stack_info:
-            payload["stack_info"] = self.formatStack(record.stack_info)
+            payload["stack_info"] = redact_phone_numbers(self.formatStack(record.stack_info))
         return json.dumps(payload, default=str, separators=(",", ":"))
 
 

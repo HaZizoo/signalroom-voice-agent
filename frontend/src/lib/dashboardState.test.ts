@@ -3,13 +3,16 @@ import {
   addReceivedSms,
   addSms,
   applyCallReconnected,
+  applyLanguageChanged,
   applyToolCompleted,
   applyToolStarted,
   applyTranscript,
+  hydrateCalls,
   hydrateSmsLog,
   type SmsLogEntry,
 } from './dashboardState';
 import type {
+  CallLanguageChanged,
   CallRecord,
   CallReconnected,
   SmsLogEntryData,
@@ -358,5 +361,44 @@ describe('snapshot hydration', () => {
     expect(hydrated).toHaveLength(1);
     expect(hydrated[0].kind).toBe('sent');
     expect(hydrated[0].id).toBeTruthy();
+  });
+});
+
+describe('call.language_changed', () => {
+  it('updates only the matching call language', () => {
+    const first = callRecord({ language: 'en-US' });
+    const other = callRecord({ id: 'call-2', provider_call_sid: 'CA222', language: 'fr-FR' });
+    const change: CallLanguageChanged = {
+      call_sid: 'CA111',
+      language: 'de-DE',
+      previous_language: 'en-US',
+    };
+
+    const next = applyLanguageChanged([first, other], change);
+    expect(next[0]).toMatchObject({ id: CALL_ID, language: 'de-DE' });
+    expect(next[1]).toBe(other);
+
+    const missing: CallLanguageChanged = {
+      call_sid: 'CA999',
+      language: 'es-ES',
+      previous_language: 'en-US',
+    };
+    const unchanged = [first, other];
+    expect(applyLanguageChanged(unchanged, missing)).toBe(unchanged);
+  });
+});
+
+describe('snapshot language hydration', () => {
+  it('keeps snapshot language and defaults missing or blank values to en-US', () => {
+    const active = callRecord({ language: 'de-DE', started_at: '2026-12-29T16:02:00Z' });
+    const missing = callRecord({ id: 'call-2', provider_call_sid: 'CA222' });
+    const blank = callRecord({ id: 'call-3', provider_call_sid: 'CA333', language: '  ' });
+
+    const hydrated = hydrateCalls([missing, active, blank]);
+    expect(hydrated.map((call) => call.id)).toEqual([CALL_ID, 'call-2', 'call-3']);
+    expect(hydrated[0]).toMatchObject({ id: CALL_ID, language: 'de-DE' });
+    expect(hydrated[1]).toMatchObject({ id: 'call-2', language: 'en-US' });
+    expect(hydrated[2]).toMatchObject({ id: 'call-3', language: 'en-US' });
+    expect(hydrateCalls(undefined)).toEqual([]);
   });
 });
