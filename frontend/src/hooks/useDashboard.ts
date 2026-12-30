@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { DashboardEvent } from '../types';
+export { dashboardSocketUrl } from '../lib/urls';
 
 export type ConnectionStatus = 'connected' | 'reconnecting';
 
@@ -8,17 +9,8 @@ export interface DashboardConnection {
   epoch: number;
 }
 
-export function dashboardSocketUrl(apiBaseUrl: string): string {
-  const url = new URL(apiBaseUrl);
-  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
-  url.pathname = `${url.pathname.replace(/\/+$/, '')}/ws/dashboard`;
-  url.search = '';
-  url.hash = '';
-  return url.toString();
-}
-
 export function useDashboard(
-  apiBaseUrl: string,
+  socketUrl: string,
   onEvent: (event: DashboardEvent) => void,
 ): DashboardConnection {
   const [status, setStatus] = useState<ConnectionStatus>('reconnecting');
@@ -45,7 +37,7 @@ export function useDashboard(
     function connect(): void {
       if (disposed) return;
       try {
-        socket = new WebSocket(dashboardSocketUrl(apiBaseUrl));
+        socket = new WebSocket(socketUrl);
       } catch {
         setStatus('reconnecting');
         scheduleReconnect();
@@ -98,7 +90,7 @@ export function useDashboard(
         socket.close();
       }
     };
-  }, [apiBaseUrl]);
+  }, [socketUrl]);
 
   return { status, epoch };
 }

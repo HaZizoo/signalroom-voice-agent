@@ -210,7 +210,8 @@ export class BrowserCallController {
         cache: 'no-store',
       });
     } catch {
-      this.fail(`Cannot reach the backend at ${this.apiBaseUrl}.`);
+      const target = this.apiBaseUrl || (typeof window !== 'undefined' ? window.location.origin : 'the server');
+      this.fail(`Cannot reach the backend at ${target}.`);
       return;
     }
     if (this.disposed) return;

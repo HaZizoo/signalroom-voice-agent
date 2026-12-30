@@ -62,7 +62,8 @@ export function IncidentPanel({
       );
       setReplyBody('');
     } catch {
-      setReplyError(`Cannot reach the backend at ${apiBaseUrl}.`);
+      const target = apiBaseUrl || window.location.origin;
+      setReplyError(`Cannot reach the backend at ${target}.`);
     } finally {
       setSendingReply(false);
     }

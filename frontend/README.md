@@ -36,8 +36,12 @@ Open `http://127.0.0.1:5173`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `VITE_API_BASE_URL` | `http://localhost:8000` | Backend origin. The dashboard WebSocket URL is derived from it (`ws://.../ws/dashboard`, or `wss://.../ws/dashboard` when the origin starts with `https://`). |
+| `VITE_API_BASE_URL` | `http://localhost:8000` (blank on `*.vercel.app`) | Backend origin for HTTP requests. On `*.vercel.app` it defaults to same-origin relative URLs proxied by `vercel.json` to Render; locally it also supplies the default WebSocket origin. |
+| `VITE_USE_SAME_ORIGIN_API` | `false` | Set to `true` to force same-origin relative HTTP URLs such as `/api/voice/token`. The Vite dev server proxies `/api`, `/health`, and `/sms/inbound` to `http://127.0.0.1:8000`. |
+| `VITE_WS_URL` | blank | Full WebSocket URL for live dashboard events, connected directly to Render. Blank derives it from `VITE_API_BASE_URL`, falling back to `wss://signalroom-voice-agent.onrender.com/ws/dashboard` on `*.vercel.app`. |
 | `VITE_DIAL_IN_NUMBER` | `Not configured` | Number shown in the header as the dial-in line. |
+
+On Vercel, `frontend/vercel.json` rewrites `/api/:path*`, `/health`, and `/sms/inbound` to `https://signalroom-voice-agent.onrender.com` so browser HTTP calls stay on the Vercel domain and are not blocked by ad-blockers targeting `onrender.com`.
 
 ## Checks
 

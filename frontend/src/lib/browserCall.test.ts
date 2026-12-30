@@ -225,6 +225,24 @@ describe('BrowserCallController', () => {
     expect(device.destroyCalls).toBe(1);
   });
 
+  it('posts to a same-origin relative token URL when the API base is empty', async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse(LIVE_TOKEN)) as unknown as typeof fetch;
+    const controller = new BrowserCallController({
+      apiBaseUrl: '',
+      fetchImpl,
+      createDevice: (token) => new FakeDevice(token) as unknown as Device,
+    });
+
+    await controller.startCall();
+
+    const [url] = (fetchImpl as unknown as ReturnType<typeof vi.fn>).mock.calls[0] as [
+      string,
+      RequestInit,
+    ];
+    expect(url).toBe('/api/voice/token');
+    controller.dispose();
+  });
+
   it('reports the HTTP error when the token endpoint rejects the request', async () => {
     const fetchImpl = vi.fn(async () =>
       jsonResponse({ detail: { message: 'Too many requests' } }, 429, { 'Retry-After': '30' }),

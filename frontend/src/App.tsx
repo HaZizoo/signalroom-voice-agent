@@ -6,6 +6,7 @@ import { IncidentPanel } from './components/IncidentPanel';
 import { TranscriptPanel } from './components/TranscriptPanel';
 import { TriggerCallPanel } from './components/TriggerCallPanel';
 import { useDashboard } from './hooks/useDashboard';
+import { resolveApiBaseUrl, resolveDashboardSocketUrl } from './lib/urls';
 import {
   addReceivedSms,
   addSms,
@@ -32,9 +33,11 @@ import type {
   TranscriptEntry,
 } from './types';
 
-const API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL?.trim() || 'http://localhost:8000'
-).replace(/\/+$/, '');
+const API_BASE_URL = resolveApiBaseUrl(import.meta.env, window.location);
+// HTTP goes same-origin (Vercel rewrites proxy /api and /health to Render),
+// while the live dashboard socket connects directly to Render.
+const DASHBOARD_SOCKET_URL = resolveDashboardSocketUrl(import.meta.env, window.location);
+const API_DISPLAY_URL = API_BASE_URL || window.location.origin;
 const DIAL_IN_NUMBER = import.meta.env.VITE_DIAL_IN_NUMBER?.trim() || 'Not configured';
 
 async function fetchJson<T>(url: string, signal: AbortSignal): Promise<T> {
@@ -147,7 +150,7 @@ export default function App() {
   }, []);
 
   const { status: connection, epoch: connectionEpoch } = useDashboard(
-    API_BASE_URL,
+    DASHBOARD_SOCKET_URL,
     handleEvent,
   );
 
@@ -224,7 +227,7 @@ export default function App() {
 
       {connection === 'reconnecting' && (
         <div className="border-b border-amber-400/20 bg-amber-400/5 px-4 py-1.5 text-center text-xs text-amber-200 sm:px-6">
-          Dashboard stream is reconnecting to {API_BASE_URL}. Start the backend if it is not running.
+          Dashboard stream is reconnecting to {API_DISPLAY_URL}. Start the backend if it is not running.
         </div>
       )}
 
