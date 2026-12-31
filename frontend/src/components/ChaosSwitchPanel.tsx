@@ -95,8 +95,8 @@ export function ChaosSwitchPanel({
   }
 
   return (
-    <section className="shrink-0 rounded-xl border border-rose-500/30 bg-slate-900/60 p-4 shadow-lg shadow-black/20">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+    <section className="shrink-0 rounded-xl border border-rose-500/30 bg-slate-900/60 p-3 shadow-lg shadow-black/20">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h2 className="min-w-0 text-sm font-semibold uppercase tracking-[0.14em] text-rose-200">
           Chaos Switch
         </h2>
@@ -105,14 +105,14 @@ export function ChaosSwitchPanel({
         </span>
       </div>
 
-      <div className="mb-3 space-y-1.5">
+      <div className="mb-2 space-y-1.5">
         {CHAOS_SERVICES.map((name) => {
           const state = byName.get(name);
           const status = state?.status ?? 'healthy';
           return (
             <div
               key={name}
-              className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-1.5"
+              className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-2.5 py-1"
             >
               <div className="min-w-0">
                 <p className="truncate font-mono text-[11px] text-slate-200">{name}</p>
@@ -132,7 +132,7 @@ export function ChaosSwitchPanel({
         })}
       </div>
 
-      <form onSubmit={handleTrigger} className="space-y-2.5">
+      <form onSubmit={handleTrigger} className="space-y-2">
         <label htmlFor="chaos-service" className="block text-[11px] text-slate-400">
           Service
         </label>

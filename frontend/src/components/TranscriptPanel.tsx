@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import type { ReactNode } from 'react';
 import type { ToolEntry, TranscriptEntry } from '../types';
 import { formatMetric, formatPercent, severityLabel } from '../lib/format';
 
@@ -124,6 +125,72 @@ function ToolCard({ entry }: { entry: ToolEntry }) {
   );
 }
 
+const STRONG = 'font-semibold text-slate-200';
+const KEY =
+  'rounded border border-slate-700 bg-slate-900 px-1 py-0.5 font-mono text-[10px] text-slate-300';
+
+const QUICK_START_STEPS: { title: string; body: ReactNode }[] = [
+  {
+    title: 'Break a Service',
+    body: (
+      <>
+        Pick a service in <strong className={STRONG}>Chaos Switch</strong> and click{' '}
+        <strong className={STRONG}>Trigger Live Outage</strong> to fault a live health endpoint.
+      </>
+    ),
+  },
+  {
+    title: 'Talk to SignalRoom',
+    body: (
+      <>
+        Click <strong className={STRONG}>Call in Browser</strong> (1-click WebRTC, no phone number
+        needed) or use <strong className={STRONG}>Call Me Now</strong> for a proactive alert call.
+      </>
+    ),
+  },
+  {
+    title: 'Test Real Guardrails',
+    body: (
+      <>
+        Interrupt mid-sentence, press <kbd className={KEY}>1</kbd> to approve rollback (or{' '}
+        <kbd className={KEY}>2</kbd> to cancel), and watch{' '}
+        <strong className={STRONG}>Incident Board</strong> (real GitHub Issues) and{' '}
+        <strong className={STRONG}>SMS Log</strong> (<kbd className={KEY}>RESOLVE</kbd> /{' '}
+        <kbd className={KEY}>STATUS</kbd>) update live.
+      </>
+    ),
+  },
+];
+
+function QuickStartCard() {
+  return (
+    <div className="mx-auto w-full max-w-xl rounded-xl border border-slate-800 bg-slate-950/50 px-4 py-3.5 shadow-inner shadow-black/20 sm:px-5">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-slate-300">
+          Judge Quick-Start
+        </p>
+        <span className="font-mono text-[10px] uppercase tracking-wide text-slate-500">
+          3 steps
+        </span>
+      </div>
+      <ol className="space-y-2.5">
+        {QUICK_START_STEPS.map((step, index) => (
+          <li key={step.title} className="flex gap-3">
+            <span className="mt-px flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-cyan-400/40 bg-cyan-500/10 font-mono text-[10px] font-semibold text-cyan-300">
+              {index + 1}
+            </span>
+            <p className="min-w-0 text-xs leading-relaxed text-slate-400">
+              <span className="font-semibold text-slate-100">{step.title}</span>
+              <span className="text-slate-600"> — </span>
+              {step.body}
+            </p>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
 export function TranscriptPanel({ entries }: TranscriptPanelProps) {
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
@@ -144,9 +211,9 @@ export function TranscriptPanel({ entries }: TranscriptPanelProps) {
 
       <div className="max-h-[520px] min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4 lg:max-h-none">
         {entries.length === 0 ? (
-          <p className="text-xs text-slate-500">
-            Waiting for call activity. Transcripts and tool calls appear here in real time.
-          </p>
+          <div className="flex h-full w-full items-center justify-center">
+            <QuickStartCard />
+          </div>
         ) : (
           entries.map((entry) => {
             if (entry.kind === 'tool') {

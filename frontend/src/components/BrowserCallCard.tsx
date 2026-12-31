@@ -64,8 +64,8 @@ export function BrowserCallCard({ apiBaseUrl, enabled, reason: unavailableReason
     : 'bg-cyan-500 text-slate-950 hover:bg-cyan-400';
 
   return (
-    <section className="shrink-0 rounded-xl border border-cyan-500/30 bg-slate-900/60 p-4 shadow-lg shadow-black/20">
-      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+    <section className="shrink-0 rounded-xl border border-cyan-500/30 bg-slate-900/60 p-3 shadow-lg shadow-black/20">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
         <h2 className="min-w-0 text-sm font-semibold uppercase tracking-[0.14em] text-cyan-100">
           Browser Call
         </h2>
@@ -74,7 +74,7 @@ export function BrowserCallCard({ apiBaseUrl, enabled, reason: unavailableReason
         </span>
       </div>
 
-      <div className="mb-3 flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-2">
+      <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/70 px-3 py-1.5">
         <span className="flex min-w-0 items-center gap-2 text-xs text-slate-300">
           <span className={`h-2 w-2 shrink-0 rounded-full ${STATUS_DOT[state]}`} />
           <span className="truncate">{STATUS_LABEL[state]}</span>
@@ -156,7 +156,7 @@ export function BrowserCallCard({ apiBaseUrl, enabled, reason: unavailableReason
         </div>
       )}
       {!inCall && state !== 'unavailable' && (
-        <p className="mt-2 text-[10px] leading-relaxed text-slate-500">
+        <p className="mt-1.5 text-[10px] leading-snug text-slate-500">
           Uses your browser microphone. No phone number or international tolls.
         </p>
       )}

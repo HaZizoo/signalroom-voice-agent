@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { ActiveCallStrip } from './components/ActiveCallStrip';
 import { BrowserCallCard } from './components/BrowserCallCard';
 import { ChaosSwitchPanel } from './components/ChaosSwitchPanel';
 import { Header } from './components/Header';
@@ -253,8 +254,8 @@ export default function App() {
         </div>
       )}
 
-      <main className="mx-auto grid max-w-[1600px] grid-cols-1 gap-4 px-4 py-4 sm:px-6 lg:h-[calc(100vh-4.5rem)] lg:grid-cols-12 lg:overflow-hidden">
-        <div className="flex min-h-0 min-w-0 flex-col gap-4 lg:col-span-3 lg:overflow-y-auto lg:pr-1">
+      <main className="mx-auto grid max-w-[1600px] grid-cols-1 gap-4 px-4 py-4 sm:px-6 lg:h-[calc(100vh-4rem)] lg:grid-cols-12 lg:overflow-hidden">
+        <div className="flex min-h-0 min-w-0 flex-col gap-2.5 lg:col-span-3 lg:overflow-y-auto lg:pr-1">
           <BrowserCallCard
             apiBaseUrl={API_BASE_URL}
             enabled={browserCallEnabled}
@@ -269,17 +270,15 @@ export default function App() {
           />
           <TriggerCallPanel
             apiBaseUrl={API_BASE_URL}
-            calls={calls}
-            escalations={escalations}
             phone={phone}
             onPhoneChange={setPhone}
-            avgTtftMs={avgTtftMs}
             active={sidebarAction === 'call'}
             onActionStart={() => setSidebarAction('call')}
           />
         </div>
 
-        <div className="flex min-h-0 min-w-0 flex-col lg:col-span-6">
+        <div className="flex min-h-0 min-w-0 flex-col gap-3 lg:col-span-6">
+          <ActiveCallStrip calls={calls} escalations={escalations} avgTtftMs={avgTtftMs} />
           <TranscriptPanel entries={transcript} />
         </div>
 
