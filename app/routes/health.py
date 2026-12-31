@@ -16,6 +16,8 @@ def create_router(settings: Settings) -> APIRouter:
         return HealthResponse(
             status="ok",
             twilio_mock_mode=settings.twilio_mock_mode,
+            browser_call_enabled=settings.browser_call_enabled,
+            browser_call_reason=settings.browser_call_reason,
             service="signalroom",
         )
 

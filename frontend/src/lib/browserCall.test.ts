@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Call, Device } from '@twilio/voice-sdk';
 import {
+  BROWSER_CALL_UNAVAILABLE_REASON,
   BrowserCallController,
   type BrowserCallSnapshot,
 } from './browserCall';
+import { hydrateBrowserCallAvailability } from './dashboardState';
 
 vi.mock('@twilio/voice-sdk', () => ({
   Device: class Device {},
@@ -243,7 +245,7 @@ describe('BrowserCallController', () => {
     controller.dispose();
   });
 
-  it('reports the HTTP error when the token endpoint rejects the request', async () => {
+  it('reports the HTTP status and detail when the token endpoint rejects the request', async () => {
     const fetchImpl = vi.fn(async () =>
       jsonResponse({ detail: { message: 'Too many requests' } }, 429, { 'Retry-After': '30' }),
     ) as unknown as typeof fetch;
@@ -252,7 +254,108 @@ describe('BrowserCallController', () => {
     await controller.startCall();
 
     expect(controller.snapshot.state).toBe('error');
-    expect(controller.snapshot.error).toBe('Too many requests');
+    expect(controller.snapshot.error).toBe('HTTP 429: Too many requests');
+    expect(controller.snapshot.error).toContain('429');
     expect(FakeDevice.instances).toHaveLength(0);
+  });
+
+  it('reports the HTTP status and server reason for non-JSON error bodies', async () => {
+    const fetchImpl = vi.fn(async () => ({
+      ok: false,
+      status: 502,
+      headers: new Headers(),
+      text: async () => '<html>Bad Gateway</html>',
+    })) as unknown as typeof fetch;
+    const { controller } = makeController(fetchImpl);
+
+    await controller.startCall();
+
+    expect(controller.snapshot.state).toBe('error');
+    expect(controller.snapshot.error).toBe(
+      'HTTP 502: The browser call token request failed.',
+    );
+  });
+
+  it('reports plain-text HTTP error bodies with the status code', async () => {
+    const fetchImpl = vi.fn(async () => ({
+      ok: false,
+      status: 503,
+      headers: new Headers(),
+      text: async () => 'Service temporarily unavailable',
+    })) as unknown as typeof fetch;
+    const { controller } = makeController(fetchImpl);
+
+    await controller.startCall();
+
+    expect(controller.snapshot.error).toBe(
+      'HTTP 503: Service temporarily unavailable',
+    );
+  });
+
+  it('only uses the backend reachability message for network TypeErrors', async () => {
+    const networkFetch = vi.fn(async () => {
+      throw new TypeError('Failed to fetch');
+    }) as unknown as typeof fetch;
+    const network = makeController(networkFetch).controller;
+    await network.startCall();
+
+    expect(network.snapshot.state).toBe('error');
+    expect(network.snapshot.error).toContain('Cannot reach the backend');
+    expect(network.snapshot.error).toContain('browser extension');
+
+    const otherFetch = vi.fn(async () => {
+      throw new Error('Proxy configuration error');
+    }) as unknown as typeof fetch;
+    const other = makeController(otherFetch).controller;
+    await other.startCall();
+
+    expect(other.snapshot.state).toBe('error');
+    expect(other.snapshot.error).toBe('Proxy configuration error');
+    expect(other.snapshot.error).not.toContain('Cannot reach the backend');
+  });
+
+  it('surfaces the Twilio error message when device.connect rejects', async () => {
+    const fetchImpl = vi.fn(async () => jsonResponse(LIVE_TOKEN)) as unknown as typeof fetch;
+    const controller = new BrowserCallController({
+      apiBaseUrl: 'http://backend.test',
+      fetchImpl,
+      createDevice: () => {
+        const device = new FakeDevice('token');
+        device.connectError = Object.assign(new Error('Twilio token expired'), {
+          code: 20101,
+        });
+        return device as unknown as Device;
+      },
+    });
+
+    await controller.startCall();
+
+    expect(controller.snapshot.state).toBe('error');
+    expect(controller.snapshot.error).toBe('Twilio token expired');
+  });
+
+  it('hydrates browser_call_enabled:false from a snapshot into a muted unavailable card', async () => {
+    const availability = hydrateBrowserCallAvailability({
+      browser_call_enabled: false,
+      browser_call_reason: BROWSER_CALL_UNAVAILABLE_REASON,
+    });
+
+    expect(availability).toEqual({
+      enabled: false,
+      reason: BROWSER_CALL_UNAVAILABLE_REASON,
+    });
+
+    const fetchImpl = vi.fn(async () => jsonResponse(LIVE_TOKEN)) as unknown as typeof fetch;
+    const { controller } = makeController(fetchImpl);
+
+    controller.setAvailability(availability?.enabled, availability?.reason);
+
+    expect(controller.snapshot.state).toBe('unavailable');
+    expect(controller.snapshot.muted).toBe(false);
+    expect(controller.snapshot.error).toBeNull();
+    expect(controller.snapshot.reason).toBe(BROWSER_CALL_UNAVAILABLE_REASON);
+
+    await controller.startCall();
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 });

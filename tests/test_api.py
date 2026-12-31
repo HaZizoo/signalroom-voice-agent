@@ -11,11 +11,13 @@ from conftest import (
     FakeLLM,
     content_script,
     dashboard_next_call_status,
+    make_real_settings,
     make_settings,
     setup_frame,  # noqa: F401  (kept for symmetry with voice tests)
     tool_call_script,
 )
 
+from app.config import BROWSER_CALL_UNAVAILABLE_REASON
 from app.models import WELCOME_GREETING
 
 
@@ -27,6 +29,8 @@ def test_health_and_localhost_cors(client_factory):
         assert response.json() == {
             "status": "ok",
             "twilio_mock_mode": True,
+            "browser_call_enabled": False,
+            "browser_call_reason": BROWSER_CALL_UNAVAILABLE_REASON,
             "service": "signalroom",
         }
 
@@ -39,6 +43,26 @@ def test_health_and_localhost_cors(client_factory):
         )
         assert preflight.status_code in (200, 204)
         assert preflight.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+
+def test_health_and_snapshot_report_live_browser_calling(client_factory):
+    settings = make_real_settings(
+        twilio_api_key_sid="SK" + "1" * 32,
+        twilio_api_key_secret="test-api-key-secret-0123456789abcdef",
+        twilio_twiml_app_sid="AP" + "2" * 32,
+    )
+    client, _ = client_factory(settings=settings)
+    with client:
+        health = client.get("/health")
+        assert health.status_code == 200
+        body = health.json()
+        assert body["browser_call_enabled"] is True
+        assert body["browser_call_reason"] is None
+
+        with client.websocket_connect("/ws/dashboard") as dashboard:
+            snapshot = dashboard.receive_json()
+            assert snapshot["data"]["browser_call_enabled"] is True
+            assert snapshot["data"]["browser_call_reason"] is None
 
 
 def test_cors_origins_are_configurable(client_factory):
@@ -150,6 +174,8 @@ def test_outbound_mock_call_broadcasts_ordered_dashboard_events(client_factory):
             assert snapshot["data"]["calls"] == []
             assert snapshot["data"]["incidents"] == []
             assert snapshot["data"]["twilio_mock_mode"] is True
+            assert snapshot["data"]["browser_call_enabled"] is False
+            assert snapshot["data"]["browser_call_reason"] == BROWSER_CALL_UNAVAILABLE_REASON
             services = snapshot["data"]["services"]
             assert set(service["service_name"] for service in services) >= {
                 "payments-worker",

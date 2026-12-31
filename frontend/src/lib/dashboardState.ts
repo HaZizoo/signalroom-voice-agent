@@ -37,6 +37,25 @@ export function sortCalls(calls: CallRecord[]): CallRecord[] {
 
 const DEFAULT_LANGUAGE = 'en-US';
 
+export interface BrowserCallAvailability {
+  enabled: boolean;
+  reason: string | null;
+}
+
+/** Hydrate browser-call availability from a dashboard snapshot or /health payload. */
+export function hydrateBrowserCallAvailability(
+  data: { browser_call_enabled?: unknown; browser_call_reason?: unknown } | null | undefined,
+): BrowserCallAvailability | null {
+  if (!data || typeof data !== 'object') return null;
+  if (typeof data.browser_call_enabled !== 'boolean') return null;
+  const reason =
+    typeof data.browser_call_reason === 'string' ? data.browser_call_reason.trim() : '';
+  return {
+    enabled: data.browser_call_enabled,
+    reason: reason.length > 0 ? reason : null,
+  };
+}
+
 export function normalizeLanguage(value: unknown): string {
   if (typeof value !== 'string') return DEFAULT_LANGUAGE;
   const trimmed = value.trim();

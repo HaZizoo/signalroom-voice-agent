@@ -40,6 +40,9 @@ export const IDLE_BROWSER_CALL: BrowserCallSnapshot = {
   connectedAt: null,
 };
 
+export const BROWSER_CALL_UNAVAILABLE_REASON =
+  'Browser calling activates once Twilio API Key & TwiML App SID are configured in live mode.';
+
 type BrowserCallListener = (snapshot: BrowserCallSnapshot) => void;
 
 export interface BrowserCallControllerOptions {
@@ -52,15 +55,68 @@ export interface BrowserCallControllerOptions {
 function errorMessage(error: unknown, fallback: string): string {
   if (typeof error === 'string' && error.trim()) return error.trim();
   if (typeof error === 'object' && error !== null) {
-    const record = error as { message?: unknown; code?: unknown };
-    if (typeof record.message === 'string' && record.message.trim()) {
-      return record.message.trim();
+    const record = error as {
+      message?: unknown;
+      explanation?: unknown;
+      description?: unknown;
+      code?: unknown;
+    };
+    for (const key of ['message', 'explanation', 'description', 'code'] as const) {
+      const value = record[key];
+      if (typeof value === 'string' && value.trim()) {
+        return value.trim();
+      }
     }
-    if (typeof record.code === 'string' && record.code.trim()) {
-      return record.code.trim();
+    if (typeof record.code === 'number' && Number.isFinite(record.code)) {
+      return `Twilio error ${record.code}`;
     }
   }
   return fallback;
+}
+
+function isNetworkTypeError(error: unknown): boolean {
+  if (error instanceof TypeError) return true;
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    (error as { name?: unknown }).name === 'TypeError'
+  );
+}
+
+function serverDetailFromPayload(payload: unknown): string | null {
+  const detail = extractErrorMessage(payload);
+  if (detail) return detail;
+  if (typeof payload !== 'object' || payload === null) return null;
+  const record = payload as { reason?: unknown; message?: unknown; error?: unknown };
+  for (const value of [record.reason, record.message, record.error]) {
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  if (typeof record.error === 'object' && record.error !== null) {
+    return errorMessage(record.error, '') || null;
+  }
+  return null;
+}
+
+async function readHttpErrorDetail(response: Response): Promise<string | null> {
+  try {
+    if (typeof response.text === 'function') {
+      const raw = await response.text();
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        return (
+          serverDetailFromPayload(parsed) ??
+          (trimmed.startsWith('<') ? null : trimmed.slice(0, 300))
+        );
+      } catch {
+        return trimmed.startsWith('<') ? null : trimmed.slice(0, 300);
+      }
+    }
+    return serverDetailFromPayload(await response.json());
+  } catch {
+    return null;
+  }
 }
 
 function normalizeBaseUrl(value: string): string {
@@ -83,10 +139,12 @@ export class BrowserCallController {
   private device: Device | null = null;
   private call: Call | null = null;
   private disposed = false;
+  private availabilityDisabled = false;
 
   constructor(options: BrowserCallControllerOptions) {
     this.apiBaseUrl = normalizeBaseUrl(options.apiBaseUrl);
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    // Bind through a wrapper so browsers never reject an unbound fetch call.
+    this.fetchImpl = options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
     this.createDevice =
       options.createDevice ??
       ((token: string) => new Device(token, { logLevel: 'warn' }));
@@ -186,8 +244,45 @@ export class BrowserCallController {
     this.setState('idle');
   }
 
+  setAvailability(
+    enabled: boolean | null | undefined,
+    reason?: string | null,
+  ): void {
+    if (this.disposed || enabled === null || enabled === undefined) return;
+    if (!enabled) {
+      this.availabilityDisabled = true;
+      if (
+        this.state === 'connecting' ||
+        this.state === 'connected' ||
+        this.state === 'disconnecting'
+      ) {
+        return;
+      }
+      this.teardownDevice();
+      this.error = null;
+      this.muted = false;
+      this.connectedAt = null;
+      const nextReason =
+        typeof reason === 'string' && reason.trim()
+          ? reason.trim()
+          : BROWSER_CALL_UNAVAILABLE_REASON;
+      if (this.state === 'unavailable' && this.reason === nextReason) return;
+      this.reason = nextReason;
+      this.state = 'unavailable';
+      this.emit();
+      return;
+    }
+    this.availabilityDisabled = false;
+    if (this.state === 'unavailable') {
+      this.reason = null;
+      this.error = null;
+      this.state = 'idle';
+      this.emit();
+    }
+  }
+
   async startCall(): Promise<void> {
-    if (this.disposed) return;
+    if (this.disposed || this.availabilityDisabled) return;
     if (
       this.state === 'connecting' ||
       this.state === 'connected' ||
@@ -209,31 +304,35 @@ export class BrowserCallController {
         headers: { Accept: 'application/json' },
         cache: 'no-store',
       });
-    } catch {
-      const target = this.apiBaseUrl || (typeof window !== 'undefined' ? window.location.origin : 'the server');
-      this.fail(`Cannot reach the backend at ${target}.`);
+    } catch (error) {
+      if (isNetworkTypeError(error)) {
+        const target =
+          this.apiBaseUrl ||
+          (typeof window !== 'undefined' ? window.location.origin : 'the server');
+        this.fail(
+          `Cannot reach the backend at ${target}. Check that the backend is running and that no browser extension is blocking the request.`,
+        );
+      } else {
+        this.fail(errorMessage(error, 'Could not request a browser call token.'));
+      }
       return;
     }
     if (this.disposed) return;
 
     if (!response.ok) {
-      let detail: string | null = null;
-      try {
-        detail = extractErrorMessage(await response.json());
-      } catch {
-        detail = null;
-      }
+      const detail = await readHttpErrorDetail(response);
+      let fallbackDetail: string | null = null;
       if (response.status === 401) {
-        detail = detail ?? 'A valid demo access token is required for browser calling.';
+        fallbackDetail = 'A valid demo access token is required for browser calling.';
       } else if (response.status === 429) {
         const retryAfter = response.headers.get('Retry-After');
-        detail =
-          detail ??
-          (retryAfter
-            ? `Too many browser call requests. Try again in ${retryAfter} seconds.`
-            : 'Too many browser call requests. Try again shortly.');
+        fallbackDetail = retryAfter
+          ? `Too many browser call requests. Try again in ${retryAfter} seconds.`
+          : 'Too many browser call requests. Try again shortly.';
       }
-      this.fail(detail ?? `Voice token request failed with status ${response.status}.`);
+      const message =
+        detail ?? fallbackDetail ?? 'The browser call token request failed.';
+      this.fail(`HTTP ${response.status}: ${message}`);
       return;
     }
 
@@ -358,9 +457,19 @@ export interface UseBrowserCallResult extends BrowserCallSnapshot {
   sendDigit: (digit: BrowserCallDigit) => void;
 }
 
-export function useBrowserCall(apiBaseUrl: string): UseBrowserCallResult {
+export interface BrowserCallAvailabilityOptions {
+  enabled?: boolean | null;
+  reason?: string | null;
+}
+
+export function useBrowserCall(
+  apiBaseUrl: string,
+  availability?: BrowserCallAvailabilityOptions,
+): UseBrowserCallResult {
   const controllerRef = useRef<BrowserCallController | null>(null);
   const [snapshot, setSnapshot] = useState<BrowserCallSnapshot>(IDLE_BROWSER_CALL);
+  const availabilityEnabled = availability?.enabled;
+  const availabilityReason = availability?.reason;
 
   useEffect(() => {
     const controller = new BrowserCallController({ apiBaseUrl });
@@ -375,6 +484,10 @@ export function useBrowserCall(apiBaseUrl: string): UseBrowserCallResult {
       }
     };
   }, [apiBaseUrl]);
+
+  useEffect(() => {
+    controllerRef.current?.setAvailability(availabilityEnabled, availabilityReason);
+  }, [apiBaseUrl, availabilityEnabled, availabilityReason]);
 
   const startCall = useCallback(() => {
     const controller = controllerRef.current;

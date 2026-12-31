@@ -73,7 +73,11 @@ def create_router(
             await state.dashboard.send_event(
                 websocket,
                 "snapshot",
-                await state.snapshot(twilio_mock_mode=settings.twilio_mock_mode),
+                await state.snapshot(
+                    twilio_mock_mode=settings.twilio_mock_mode,
+                    browser_call_enabled=settings.browser_call_enabled,
+                    browser_call_reason=settings.browser_call_reason,
+                ),
             )
             while True:
                 await websocket.receive_text()  # Inbound messages are ignored.

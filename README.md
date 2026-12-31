@@ -185,7 +185,9 @@ Full defaults and examples are in [`.env.example`](.env.example).
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `VITE_API_BASE_URL` | `http://localhost:8000` | Backend origin. `https://` switches the dashboard socket to `wss://`. |
+| `VITE_API_BASE_URL` | `http://localhost:8000` (blank on `*.vercel.app`) | Backend origin for HTTP requests. On `*.vercel.app` it defaults to same-origin relative URLs proxied to Render by `frontend/vercel.json`. |
+| `VITE_USE_SAME_ORIGIN_API` | `false` | Set to `true` to force same-origin relative HTTP URLs (`/api/...`, `/health`) in any environment; the Vite dev server proxies them to `http://127.0.0.1:8000`. |
+| `VITE_WS_URL` | blank | Full direct WebSocket URL for `/ws/dashboard` (e.g. `wss://signalroom-voice-agent.onrender.com/ws/dashboard`). Blank derives it from `VITE_API_BASE_URL`, falling back to Render `wss://` on `*.vercel.app`. |
 | `VITE_DIAL_IN_NUMBER` | `Not configured` | Dial-in number shown in the header. |
 
 ### Keep-alive

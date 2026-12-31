@@ -64,6 +64,8 @@ export interface CallRecord {
 export interface HealthResponse {
   status: string;
   twilio_mock_mode: boolean;
+  browser_call_enabled?: boolean;
+  browser_call_reason?: string | null;
   service: string;
 }
 
@@ -154,6 +156,8 @@ export interface SnapshotData {
   services?: ServiceState[];
   escalations?: Escalation[];
   twilio_mock_mode?: boolean;
+  browser_call_enabled?: boolean;
+  browser_call_reason?: string | null;
   sms_log?: SmsLogEntryData[];
 }
 

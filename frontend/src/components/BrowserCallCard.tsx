@@ -5,6 +5,8 @@ import { formatDuration } from '../lib/format';
 
 interface BrowserCallCardProps {
   apiBaseUrl: string;
+  enabled?: boolean | null;
+  reason?: string | null;
 }
 
 const STATUS_LABEL: Record<BrowserCallState, string> = {
@@ -25,7 +27,7 @@ const STATUS_DOT: Record<BrowserCallState, string> = {
   error: 'bg-rose-500',
 };
 
-export function BrowserCallCard({ apiBaseUrl }: BrowserCallCardProps) {
+export function BrowserCallCard({ apiBaseUrl, enabled, reason: unavailableReason }: BrowserCallCardProps) {
   const {
     state,
     muted,
@@ -36,7 +38,7 @@ export function BrowserCallCard({ apiBaseUrl }: BrowserCallCardProps) {
     hangUp,
     toggleMute,
     sendDigit,
-  } = useBrowserCall(apiBaseUrl);
+  } = useBrowserCall(apiBaseUrl, { enabled, reason: unavailableReason });
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {

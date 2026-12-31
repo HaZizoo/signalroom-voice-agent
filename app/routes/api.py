@@ -13,7 +13,7 @@ from twilio.jwt.access_token import AccessToken
 from twilio.jwt.access_token.grants import VoiceGrant
 
 from app.clock import utcnow
-from app.config import GuardrailSettings, Settings
+from app.config import BROWSER_CALL_UNAVAILABLE_REASON, GuardrailSettings, Settings
 from app.models import (
     CallListResponse,
     ChaosTriggerRequest,
@@ -43,11 +43,6 @@ def create_router(
     guardrails: GuardrailSettings,
 ) -> APIRouter:
     router = APIRouter()
-    browser_call_reason = (
-        "Browser calling activates once Twilio API Key & TwiML App SID are "
-        "configured in live mode."
-    )
-
     def _provided_demo_token(request: Request) -> str:
         provided = request.headers.get("x-demo-token", "").strip()
         if not provided:
@@ -215,7 +210,7 @@ def create_router(
                     mode="unconfigured",
                     token=None,
                     identity=identity,
-                    reason=browser_call_reason,
+                    reason=BROWSER_CALL_UNAVAILABLE_REASON,
                 )
                 return fallback.model_dump(exclude={"expires_in"})
             live_response = VoiceTokenResponse(
@@ -232,7 +227,7 @@ def create_router(
             mode=mode,
             token=None,
             identity=identity,
-            reason=browser_call_reason,
+            reason=settings.browser_call_reason or BROWSER_CALL_UNAVAILABLE_REASON,
         )
         return fallback.model_dump(exclude={"expires_in"})
 

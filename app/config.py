@@ -14,6 +14,10 @@ from app.languages import DEFAULT_LANGUAGE_HINTS, parse_language_hints
 E164_PATTERN = re.compile(r"^\+[1-9][0-9]{7,14}$")
 DOMAIN_PATTERN = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$")
 GITHUB_REPO_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+BROWSER_CALL_UNAVAILABLE_REASON = (
+    "Browser calling activates once Twilio API Key & TwiML App SID are "
+    "configured in live mode."
+)
 
 # ConversationRelay tuning defaults (Deepgram Flux + ElevenLabs v4 Turbo).
 # ElevenLabs v4/v4_turbo voices reject numeric speed multipliers other than 1.0,
@@ -142,6 +146,18 @@ class Settings(BaseSettings):
         if self.twilio_mock_mode:
             return "mock"
         return "live" if self.browser_calling_configured else "unconfigured"
+
+    @property
+    def browser_call_enabled(self) -> bool:
+        """Mirror POST /api/voice/token: only live mode with credentials can call."""
+
+        return self.voice_token_mode == "live"
+
+    @property
+    def browser_call_reason(self) -> str | None:
+        if self.browser_call_enabled:
+            return None
+        return BROWSER_CALL_UNAVAILABLE_REASON
 
     @property
     def github_configured(self) -> bool:

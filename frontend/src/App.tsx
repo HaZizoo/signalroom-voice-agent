@@ -16,6 +16,7 @@ import {
   applyToolStarted,
   applyTranscript,
   finalizeCallTranscript,
+  hydrateBrowserCallAvailability,
   hydrateCalls,
   hydrateSmsLog,
   sortIncidents,
@@ -57,6 +58,8 @@ export default function App() {
   const [escalations, setEscalations] = useState<Record<string, Escalation>>({});
   const [phone, setPhone] = useState('');
   const [mockMode, setMockMode] = useState<boolean | null>(null);
+  const [browserCallEnabled, setBrowserCallEnabled] = useState<boolean | null>(null);
+  const [browserCallReason, setBrowserCallReason] = useState<string | null>(null);
   const [sidebarAction, setSidebarAction] = useState<'call' | 'chaos' | null>(null);
   const [reconnectNotice, setReconnectNotice] = useState<string | null>(null);
 
@@ -82,6 +85,11 @@ export default function App() {
         const snapshotMode = event.data.twilio_mock_mode;
         if (typeof snapshotMode === 'boolean') {
           setMockMode(snapshotMode);
+        }
+        const browserCall = hydrateBrowserCallAvailability(event.data);
+        if (browserCall) {
+          setBrowserCallEnabled(browserCall.enabled);
+          setBrowserCallReason(browserCall.reason);
         }
         break;
       }
@@ -197,6 +205,11 @@ export default function App() {
             'Health response has no boolean twilio_mock_mode; keeping the dashboard snapshot mode.',
           );
         }
+        const browserCall = hydrateBrowserCallAvailability(healthResult.value);
+        if (browserCall) {
+          setBrowserCallEnabled(browserCall.enabled);
+          setBrowserCallReason(browserCall.reason);
+        }
       } else {
         console.warn(
           'Health request failed; keeping the dashboard snapshot mode.',
@@ -242,7 +255,11 @@ export default function App() {
 
       <main className="mx-auto grid max-w-[1600px] grid-cols-1 gap-4 px-4 py-4 sm:px-6 lg:h-[calc(100vh-4.5rem)] lg:grid-cols-12 lg:overflow-hidden">
         <div className="flex min-h-0 min-w-0 flex-col gap-4 lg:col-span-3 lg:overflow-y-auto lg:pr-1">
-          <BrowserCallCard apiBaseUrl={API_BASE_URL} />
+          <BrowserCallCard
+            apiBaseUrl={API_BASE_URL}
+            enabled={browserCallEnabled}
+            reason={browserCallReason}
+          />
           <ChaosSwitchPanel
             apiBaseUrl={API_BASE_URL}
             services={services}

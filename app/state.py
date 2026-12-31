@@ -411,7 +411,13 @@ class AppState:
         async with self._sms_log_lock:
             self._sms_log.appendleft(entry)
 
-    async def snapshot(self, *, twilio_mock_mode: bool) -> SnapshotData:
+    async def snapshot(
+        self,
+        *,
+        twilio_mock_mode: bool,
+        browser_call_enabled: bool = False,
+        browser_call_reason: str | None = None,
+    ) -> SnapshotData:
         calls = await self.list_calls(100)
         live_languages = {
             live.provider_call_sid: live.active_language
@@ -438,6 +444,8 @@ class AppState:
             incidents=incidents,
             services=services,
             twilio_mock_mode=twilio_mock_mode,
+            browser_call_enabled=browser_call_enabled,
+            browser_call_reason=browser_call_reason,
             escalations=escalations,
             sms_log=sms_log,
         )

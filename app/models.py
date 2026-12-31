@@ -127,6 +127,8 @@ class ChaosTriggerResponse(StrictOutput):
 class HealthResponse(StrictOutput):
     status: Literal["ok"]
     twilio_mock_mode: bool
+    browser_call_enabled: bool = False
+    browser_call_reason: str | None = None
     service: Literal["signalroom"]
 
 
@@ -459,6 +461,8 @@ class SnapshotData(StrictOutput):
     incidents: list[Incident]
     services: list[ServiceState]
     twilio_mock_mode: bool
+    browser_call_enabled: bool = False
+    browser_call_reason: str | None = None
     escalations: list[Escalation] = Field(default_factory=list)
     sms_log: list[SmsLogEntryData] = Field(default_factory=list)
 
