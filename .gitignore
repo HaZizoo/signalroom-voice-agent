@@ -1,6 +1,9 @@
-# Environment files
+# Environment files (never commit secrets; .env.example stays tracked)
 .env
+.env.local
+.env.*.local
 frontend/.env
+frontend/.env.local
 
 # Local databases
 *.db
@@ -12,8 +15,13 @@ frontend/.env
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .venv/
 venv/
+*.egg-info/
+.coverage
+htmlcov/
 
 # Node
 frontend/node_modules/
