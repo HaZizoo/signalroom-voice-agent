@@ -14,6 +14,7 @@ from pydantic import ValidationError
 from twilio.rest import Client
 
 from app.config import (
+    DEFAULT_ECHO_PROMPT_FILTERING,
     DEFAULT_EOT_THRESHOLD,
     DEFAULT_IGNORE_BACKCHANNEL,
     DEFAULT_INTERRUPT_SENSITIVITY,
@@ -201,6 +202,15 @@ def configured_session_languages(settings: Settings | None) -> list[str]:
     return _multilingual_languages(settings) or [DEFAULT_LANGUAGE]
 
 
+def _is_deepgram_flux(transcription_provider: str, speech_model: str) -> bool:
+    """True only for the Deepgram Flux pairing that supports Flux turn-taking attrs."""
+
+    return (
+        transcription_provider.strip().casefold() == "deepgram"
+        and speech_model.strip().casefold() == "flux"
+    )
+
+
 def build_twiml(public_domain: str, settings: Settings | None = None) -> str:
     """Build the tuned ConversationRelay TwiML document for inbound and outbound calls."""
 
@@ -214,7 +224,7 @@ def build_twiml(public_domain: str, settings: Settings | None = None) -> str:
     speech_timeout = settings.twilio_speech_timeout if settings is not None else DEFAULT_SPEECH_TIMEOUT
     tts_provider = settings.twilio_tts_provider if settings is not None else DEFAULT_TTS_PROVIDER
     # ElevenLabs v4/v4_turbo rejects numeric speed multipliers other than 1.0.
-    # Never append a speed suffix to the configured voice.
+    # Never append a speed suffix to the configured voice; pass -v4/-v4_turbo through as-is.
     tts_voice = settings.twilio_tts_voice if settings is not None else DEFAULT_TTS_VOICE
     interrupt_sensitivity = (
         settings.twilio_interrupt_sensitivity
@@ -226,6 +236,11 @@ def build_twiml(public_domain: str, settings: Settings | None = None) -> str:
         if settings is not None
         else DEFAULT_IGNORE_BACKCHANNEL
     )
+    echo_prompt_filtering = (
+        settings.conversation_relay_echo_filtering
+        if settings is not None
+        else DEFAULT_ECHO_PROMPT_FILTERING
+    )
     speech_hints = settings.twilio_speech_hints if settings is not None else DEFAULT_SPEECH_HINTS
     multilingual_languages = _multilingual_languages(settings)
 
@@ -236,13 +251,23 @@ def build_twiml(public_domain: str, settings: Settings | None = None) -> str:
         ("welcomeGreeting", WELCOME_GREETING),
         ("transcriptionProvider", transcription_provider),
         ("speechModel", speech_model),
-        ("eotThreshold", eot_threshold),
-        ("speechTimeout", speech_timeout),
-        ("ttsProvider", tts_provider),
-        ("voice", tts_voice),
-        ("interruptSensitivity", interrupt_sensitivity),
-        ("ignoreBackchannel", "true" if ignore_backchannel else "false"),
     ]
+    # Flux-only turn-taking attributes must never be sent to another STT provider/model.
+    if _is_deepgram_flux(transcription_provider, speech_model):
+        attrs.extend(
+            [
+                ("eotThreshold", eot_threshold),
+                ("speechTimeout", speech_timeout),
+                ("ignoreBackchannel", "true" if ignore_backchannel else "false"),
+            ]
+        )
+    attrs.extend(
+        [
+            ("ttsProvider", tts_provider),
+            ("voice", tts_voice),
+            ("interruptSensitivity", interrupt_sensitivity),
+        ]
+    )
     if multilingual_languages:
         attrs.extend(
             [
@@ -256,10 +281,11 @@ def build_twiml(public_domain: str, settings: Settings | None = None) -> str:
         [
             ("dtmfDetection", "true"),
             ("reportInputDuringAgentSpeech", "dtmf"),
-            ("echoPromptFiltering", "true"),
-            ("applicationReconnect", "true"),
         ]
     )
+    if echo_prompt_filtering:
+        attrs.append(("echoPromptFiltering", "true"))
+    attrs.append(("applicationReconnect", "true"))
     rendered = _render_attrs(attrs)
     if not multilingual_languages:
         return (

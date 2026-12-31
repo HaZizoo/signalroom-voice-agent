@@ -42,7 +42,7 @@ FALLBACK_TIMEOUT_MESSAGE = "Sorry, the assistant is taking too long to answer, s
 FALLBACK_TOOL_MESSAGE = "Sorry, a tool failed while I was checking, so please try again."
 MAX_DURATION_MESSAGE = "The four minute call limit is reached, so goodbye."
 SILENCE_CHECK_IN = (
-    "Are you still there? Let me know if you want to approve the rollback or check another service."
+    "Are you still there? Take your time. I'm standing by whenever you're ready."
 )
 SILENCE_HANGUP_MESSAGE = "I did not hear from you, so I am ending this call now. Goodbye."
 
@@ -272,6 +272,17 @@ class Escalation(StrictOutput):
     created_at: datetime
 
 
+class WarmHandoffBrief(StrictOutput):
+    """PII-free structured brief surfaced to judges on human handoff."""
+
+    incident_id: str | None = Field(default=None, pattern=INCIDENT_ID_PATTERN)
+    service_name: str | None = Field(default=None, pattern=SERVICE_NAME_PATTERN)
+    caller_handle: str = Field(pattern=r"^caller_[0-9a-f]{10}$")
+    summary: str = Field(min_length=1, max_length=1000)
+    actions_taken: list[str] = Field(default_factory=list, max_length=12)
+    escalation_target: str = Field(min_length=1, max_length=120)
+
+
 class EscalateToHumanResult(StrictOutput):
     status: Literal["escalated"] = "escalated"
     call_sid: str = Field(min_length=1)
@@ -280,6 +291,7 @@ class EscalateToHumanResult(StrictOutput):
     reason: str = Field(min_length=1, max_length=300)
     summary: str = Field(default="", max_length=1000)
     handoff_phone_number: str | None = None
+    handoff_brief: WarmHandoffBrief
     created_at: datetime
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+from app.pii import redact_phone_numbers
 from app.services_registry import SPOKEN_SERVICE_NAMES, spoken_service_name
 
 __all__ = [
@@ -69,7 +70,9 @@ def sanitize_spoken(text: str) -> str:
     if not text:
         return ""
 
-    cleaned = re.sub(r"```.*?```", " ", text, flags=re.S)
+    # Never let a raw E.164 caller or handoff number reach TTS.
+    cleaned = redact_phone_numbers(text)
+    cleaned = re.sub(r"```.*?```", " ", cleaned, flags=re.S)
     cleaned = re.sub(r"`([^`]*)`", r"\1", cleaned)
     cleaned = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", cleaned)
     cleaned = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", cleaned)

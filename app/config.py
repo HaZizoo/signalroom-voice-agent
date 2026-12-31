@@ -30,6 +30,8 @@ DEFAULT_TTS_PROVIDER = "ElevenLabs"
 DEFAULT_TTS_VOICE = "UgBBYS2sOqTuMpoF3BR0-v4_turbo"
 DEFAULT_INTERRUPT_SENSITIVITY = "medium"
 DEFAULT_IGNORE_BACKCHANNEL = True
+DEFAULT_ECHO_PROMPT_FILTERING = True
+DEFAULT_CALL_SILENCE_PROMPT_SECONDS = 14.0
 DEFAULT_SPEECH_HINTS = (
     "payments-worker,checkout-api,auth-gateway,SEV-1,SEV-2,SignalRoom,rollback,INC-001"
 )
@@ -50,7 +52,10 @@ class GuardrailSettings(BaseModel):
     max_tool_rounds: int = Field(default=5, ge=0, le=10)
     max_tool_calls_per_turn: int = Field(default=6, ge=0, le=50)
     max_spoken_sentences: int = Field(default=2, ge=1, le=10)
-    silence_prompt_seconds: float = Field(default=12.0, gt=0)
+    # <= 0 disables the app-level silence check-in timer entirely.
+    silence_prompt_seconds: float = Field(
+        default=DEFAULT_CALL_SILENCE_PROMPT_SECONDS, allow_inf_nan=False
+    )
     silence_hangup_seconds: float = Field(default=25.0, gt=0)
 
 
@@ -95,6 +100,8 @@ class Settings(BaseSettings):
     twilio_interrupt_sensitivity: str = DEFAULT_INTERRUPT_SENSITIVITY
     twilio_ignore_backchannel: bool = DEFAULT_IGNORE_BACKCHANNEL
     twilio_speech_hints: str = DEFAULT_SPEECH_HINTS
+    # Suppress speakerphone echo so it never triggers a false barge-in.
+    conversation_relay_echo_filtering: bool = DEFAULT_ECHO_PROMPT_FILTERING
     conversation_relay_multilingual: bool = True
     conversation_relay_language_hints: str = DEFAULT_LANGUAGE_HINTS
     twilio_validate_signatures: bool = True
@@ -104,13 +111,18 @@ class Settings(BaseSettings):
     demo_access_token: SecretStr = SecretStr("")
     outbound_global_rpm: int = Field(default=5, ge=1)
     outbound_daily_cap: int = Field(default=50, ge=1)
+    # App-level silence check-in delay in seconds; <= 0 disables the timer.
+    call_silence_prompt_seconds: float = Field(
+        default=DEFAULT_CALL_SILENCE_PROMPT_SECONDS, allow_inf_nan=False
+    )
 
     def build_guardrails(self) -> GuardrailSettings:
-        """Process guardrails, including the env-tunable outbound anti-fraud caps."""
+        """Process guardrails, including outbound caps and the silence timer."""
 
         return GuardrailSettings(
             outbound_global_rpm=self.outbound_global_rpm,
             outbound_daily_cap=self.outbound_daily_cap,
+            silence_prompt_seconds=self.call_silence_prompt_seconds,
         )
 
     @property
@@ -239,12 +251,13 @@ class Settings(BaseSettings):
     @field_validator("twilio_eot_threshold")
     @classmethod
     def _validate_eot_threshold(cls, value: str) -> str:
+        # Deepgram Flux end-of-turn threshold is tuned within 0.5-0.9.
         try:
             numeric = float(value)
         except ValueError as exc:
-            raise ValueError("TWILIO_EOT_THRESHOLD must be a number between 0 and 1.") from exc
-        if not 0.0 < numeric <= 1.0:
-            raise ValueError("TWILIO_EOT_THRESHOLD must be a number between 0 and 1.")
+            raise ValueError("TWILIO_EOT_THRESHOLD must be between 0.5 and 0.9.") from exc
+        if not 0.5 <= numeric <= 0.9:
+            raise ValueError("TWILIO_EOT_THRESHOLD must be between 0.5 and 0.9.")
         return value
 
     @field_validator("twilio_speech_timeout")

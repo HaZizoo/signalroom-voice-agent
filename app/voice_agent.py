@@ -344,6 +344,7 @@ class VoiceAgent:
             call_id=turn.live.call_id,
             caller_number=turn.live.caller_number,
             call_sid=turn.live.provider_call_sid,
+            caller_hash_salt=self._caller_hash_salt,
         )
         tool_rounds = 0
 
@@ -416,7 +417,7 @@ class VoiceAgent:
         if pending and re.search(r"\b(yes|confirm|approve|go ahead|roll it back)\b", prompt):
             envelope = await dispatch_tool(
                 "rollback_service", {"service_name": pending, "confirmed": True},
-                ToolRuntime(self.state, self.gateway, live.call_id, live.caller_number, live.provider_call_sid),
+                ToolRuntime(self.state, self.gateway, live.call_id, live.caller_number, live.provider_call_sid, self._caller_hash_salt),
             )
             spoken = service_spoken_form(pending, capitalize=True)
             message = f"Rollback confirmed. {spoken} is healthy again." if envelope.ok else "Sorry, the rollback failed. Please try again."
@@ -429,9 +430,9 @@ class VoiceAgent:
                 "escalate_to_human",
                 {"reason": "Caller requested human assistance", "incident_id": incident.id if incident else None,
                  "summary": prompt[:300]},
-                ToolRuntime(self.state, self.gateway, live.call_id, live.caller_number, live.provider_call_sid),
+                ToolRuntime(self.state, self.gateway, live.call_id, live.caller_number, live.provider_call_sid, self._caller_hash_salt),
             )
-            message = "I have escalated this call to a human engineer."
+            message = "I have escalated this call to a human engineer and am staying on the line with you."
             if not envelope.ok:
                 message = "I could not complete the escalation. Please reply RESOLVE by SMS or try again."
         elif re.search(r"\b(roll back|rollback|fix|restore)\b", prompt) and not pending:
@@ -440,7 +441,7 @@ class VoiceAgent:
             if target:
                 await dispatch_tool(
                     "rollback_service", {"service_name": target, "confirmed": False},
-                    ToolRuntime(self.state, self.gateway, live.call_id, live.caller_number, live.provider_call_sid),
+                    ToolRuntime(self.state, self.gateway, live.call_id, live.caller_number, live.provider_call_sid, self._caller_hash_salt),
                 )
                 message = f"I can roll back {service_spoken_form(target)}. Press 1 to confirm or 2 to cancel."
             else:
@@ -603,7 +604,7 @@ class VoiceAgent:
             incident_id = result.get("id")
 
             if name == "escalate_to_human":
-                clauses.append("escalated the call to a human engineer")
+                clauses.append("escalated the call to a human engineer and am staying on the line")
             elif name == "run_service_diagnostic":
                 if service_name:
                     clauses.append(f"diagnosed {service_name}")
@@ -686,11 +687,27 @@ class VoiceAgent:
                         f"incident_id={result.get('incident_id')}"
                     )
                 elif name == "escalate_to_human":
-                    lines.append(
-                        f"{label}: escalated incident={result.get('incident_id')} "
-                        f"reason={clip(result.get('reason'), 100)} "
-                        f"summary={clip(result.get('summary'), 160)}"
-                    )
+                    brief = result.get("handoff_brief")
+                    if isinstance(brief, dict):
+                        raw_actions = brief.get("actions_taken")
+                        actions_text = (
+                            "; ".join(str(action) for action in raw_actions)
+                            if isinstance(raw_actions, list)
+                            else ""
+                        )
+                        lines.append(
+                            f"{label}: warm_handoff target={clip(brief.get('escalation_target'), 80)} "
+                            f"incident={brief.get('incident_id')} service={brief.get('service_name')} "
+                            f"caller_handle={brief.get('caller_handle')} "
+                            f"summary={clip(brief.get('summary'), 160)} "
+                            f"actions_taken={clip(actions_text, 240)}"
+                        )
+                    else:
+                        lines.append(
+                            f"{label}: escalated incident={result.get('incident_id')} "
+                            f"reason={clip(result.get('reason'), 100)} "
+                            f"summary={clip(result.get('summary'), 160)}"
+                        )
                 else:
                     lines.append(
                         f"{label}: {clip(json.dumps(result, separators=(',', ':')), 240)}"
@@ -1101,7 +1118,7 @@ TOOL RULES:
 - create_or_update_incident: open or update the service's active incident. Use only incident IDs from tools or Active incidents.
 - rollback_service: only for a faulted service. Call confirmed=false first, ask the caller to press 1 to confirm or 2 to cancel (or get spoken approval); call confirmed=true only after approval. After rollback, say the service is healthy.
 - send_sms_summary: only with an existing incident ID, when the caller asks you to text them, using plain text. The SMS destination is resolved automatically from this call session; never pass or invent a phone number. Include the incident's github_issue_url exactly in the SMS text when present. Never speak a URL aloud.
-- escalate_to_human: use when the caller asks for a human, is frustrated or angry, or asks for anything outside diagnostics, incidents, rollback, and SMS. Give a short reason, optional incident_id, and concise summary; then say a human will follow up. Hand off; never end the call yourself.
+- escalate_to_human: use when the caller asks for a human, is frustrated or angry, or asks for anything outside diagnostics, incidents, rollback, and SMS. Give a short reason, optional incident_id, and concise summary; then calmly confirm the warm handoff and stay on the line: say you are handing this to a human engineer now and will remain on the call. Hand off; never hang up or end the call yourself. Never read out phone numbers; refer to the human team instead.
 - On a tool failure, explain briefly in one sentence; do not loop retries.
 - If CALLER MEMORY shows open incidents, greet the caller as returning and mention their open incident first.
 

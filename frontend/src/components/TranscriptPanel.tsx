@@ -44,6 +44,29 @@ function summarizeResult(entry: ToolEntry): string {
     case 'send_sms_summary':
       return `${String(result.status ?? '')} to ${String(result.to_number ?? '')} · ${String(result.provider_message_sid ?? '')}.`;
     case 'escalate_to_human': {
+      const rawBrief = result.handoff_brief;
+      if (typeof rawBrief === 'object' && rawBrief !== null) {
+        const brief = rawBrief as Record<string, unknown>;
+        const incident =
+          typeof brief.incident_id === 'string' && brief.incident_id
+            ? brief.incident_id
+            : 'no incident';
+        const service =
+          typeof brief.service_name === 'string' && brief.service_name
+            ? brief.service_name
+            : 'service unknown';
+        const handle = typeof brief.caller_handle === 'string' ? brief.caller_handle : '';
+        const target =
+          typeof brief.escalation_target === 'string'
+            ? brief.escalation_target
+            : 'human on-call engineer';
+        const briefSummary = typeof brief.summary === 'string' ? brief.summary : '';
+        const actions = Array.isArray(brief.actions_taken)
+          ? brief.actions_taken.filter((item): item is string => typeof item === 'string')
+          : [];
+        const actionsText = actions.length > 0 ? ` · Actions: ${actions.join('; ')}` : '';
+        return `Warm handoff · ${incident} · ${service} · ${handle} → ${target}. ${briefSummary}${actionsText}`;
+      }
       const reason = typeof result.reason === 'string' ? result.reason : '';
       const summary = typeof result.summary === 'string' ? result.summary : '';
       const phone =

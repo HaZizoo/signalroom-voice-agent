@@ -107,6 +107,9 @@ def create_router(
         sink: RelaySink = WebSocketRelaySink(websocket)
         live: LiveCall | None = None
         server_error: BaseException | None = None
+        silence_prompt_seconds = guardrails.silence_prompt_seconds
+        silence_hangup_seconds = guardrails.silence_hangup_seconds
+        silence_enabled = silence_prompt_seconds > 0
 
         try:
             raw_first = await websocket.receive_text()
@@ -237,8 +240,9 @@ def create_router(
 
         async def _handle_dtmf(digit: str) -> None:
             assert live is not None
-            live.silence_started_at = time.monotonic()
-            live.silence_prompted = False
+            # Any caller input (DTMF) cancels the pending silence timer and
+            # restarts the silent stretch from now.
+            _reset_silence_timer()
             pending = state.get_pending_rollback(live.call_id)
             if pending is None:
                 logger.info(
@@ -319,42 +323,77 @@ def create_router(
                 text = "Sorry, the rollback failed, so please try again."
             await _speak_app_message(text)
 
-        async def _silence_timer() -> None:
+        async def _silence_timer_for_stretch() -> None:
+            """One silent stretch: at most one check-in, then hang up if still silent."""
+
             assert live is not None
             try:
-                while not live.ended:
-                    await asyncio.sleep(0.02)
-                    if live.ended:
-                        return
-                    active = live.active_turn
-                    if (
-                        active is not None
-                        and not active.finished
-                        and active.task is not None
-                        and not active.task.done()
-                    ):
-                        live.silence_started_at = None
-                        live.silence_prompted = False
-                        continue
-                    now = time.monotonic()
-                    if live.silence_started_at is None:
-                        live.silence_started_at = now
-                        live.silence_prompted = False
-                        continue
-                    silent_for = now - live.silence_started_at
-                    if (
-                        not live.silence_prompted
-                        and silent_for >= guardrails.silence_prompt_seconds
-                    ):
-                        live.silence_prompted = True
-                        await _speak_app_message(SILENCE_CHECK_IN)
-                    if silent_for >= guardrails.silence_hangup_seconds:
-                        await _close_for_silence()
-                        return
+                await asyncio.sleep(silence_prompt_seconds)
+                if live.ended or live.connection_generation != socket_generation:
+                    return
+                active = live.active_turn
+                if (
+                    active is not None
+                    and not active.finished
+                    and active.task is not None
+                    and not active.task.done()
+                ):
+                    return
+                live.silence_prompted = True
+                logger.info(
+                    "Silence check-in for %s after %.2fs of silence",
+                    live.provider_call_sid,
+                    silence_prompt_seconds,
+                )
+                await _speak_app_message(SILENCE_CHECK_IN)
+                hangup_delay = max(0.0, silence_hangup_seconds - silence_prompt_seconds)
+                if hangup_delay > 0:
+                    await asyncio.sleep(hangup_delay)
+                if live.ended or live.connection_generation != socket_generation:
+                    return
+                active = live.active_turn
+                if (
+                    active is not None
+                    and not active.finished
+                    and active.task is not None
+                    and not active.task.done()
+                ):
+                    return
+                await _close_for_silence()
             except asyncio.CancelledError:
                 return
             except Exception:
                 logger.exception("Silence timer failed for %s", live.provider_call_sid)
+
+        def _cancel_silence_timer() -> None:
+            assert live is not None
+            task = live.silence_task
+            if task is None or task is asyncio.current_task():
+                return
+            # Never interrupt an in-progress silence hangup.
+            if live.silence_closing:
+                return
+            if not task.done():
+                task.cancel()
+            if live.silence_task is task:
+                live.silence_task = None
+
+        def _reset_silence_timer() -> None:
+            """Cancel any pending silence timer and start a fresh silent stretch."""
+
+            assert live is not None
+            _cancel_silence_timer()
+            live.silence_started_at = None
+            live.silence_prompted = False
+            if not silence_enabled:
+                return
+            if live.ended or live.connection_generation != socket_generation:
+                return
+            live.silence_started_at = time.monotonic()
+            live.silence_task = asyncio.create_task(
+                _silence_timer_for_stretch(),
+                name=f"silence-timer-{live.provider_call_sid[-6:]}",
+            )
 
         async def _close_for_silence() -> None:
             assert live is not None
@@ -478,11 +517,8 @@ def create_router(
             name=f"call-timer-{live.provider_call_sid[-6:]}",
         )
         live.timer_task = timer_task
-        silence_task = asyncio.create_task(
-            _silence_timer(),
-            name=f"silence-timer-{live.provider_call_sid[-6:]}",
-        )
-        live.silence_task = silence_task
+        # Start the first silent stretch after setup / welcome greeting.
+        _reset_silence_timer()
 
         try:
             while True:
@@ -498,6 +534,7 @@ def create_router(
                     await _handle_dtmf(event.digit)
                     continue
                 if isinstance(event, RelayInterrupt):
+                    _reset_silence_timer()
                     active = live.active_turn
                     if active is not None and not active.finished and not active.last_sent:
                         await agent.interrupt(live, event.utterance_until_interrupt)
@@ -508,6 +545,8 @@ def create_router(
                         )
                     continue
                 if isinstance(event, RelayPrompt):
+                    # Caller speech cancels any pending silence check-in immediately.
+                    _reset_silence_timer()
                     requested_language = normalize_language_tag(event.lang)
                     if requested_language != live.active_language:
                         previous_language = live.active_language
@@ -541,6 +580,7 @@ def create_router(
                         else:
                             await agent.wait_for_idle(live)
 
+                    _cancel_silence_timer()
                     live.silence_started_at = None
                     live.silence_prompted = False
                     turn_id = str(uuid.uuid4())
@@ -555,7 +595,29 @@ def create_router(
                             interrupted=False,
                         ),
                     )
-                    agent.start_turn(live, text, sink, turn_id=turn_id)
+                    started_turn = agent.start_turn(live, text, sink, turn_id=turn_id)
+                    started_task = started_turn.task
+                    if started_task is not None:
+
+                        def _arm_after_agent_turn(_done: asyncio.Task[Any]) -> None:
+                            current_live = live
+                            if current_live is None or current_live.ended:
+                                return
+                            if current_live.connection_generation != socket_generation:
+                                return
+                            if not silence_enabled:
+                                return
+                            current = current_live.active_turn
+                            if (
+                                current is not None
+                                and not current.finished
+                                and current.task is not None
+                                and not current.task.done()
+                            ):
+                                return
+                            _reset_silence_timer()
+
+                        started_task.add_done_callback(_arm_after_agent_turn)
                     continue
         except WebSocketDisconnect:
             pass
@@ -570,7 +632,6 @@ def create_router(
                     server_error,
                     socket_generation,
                     timer_task,
-                    silence_task,
                 )
             finally:
                 call_sid_context.reset(call_sid_token)
@@ -581,7 +642,6 @@ def create_router(
         server_error: BaseException | None,
         socket_generation: int,
         timer_task: asyncio.Task[Any],
-        silence_task: asyncio.Task[Any],
     ) -> None:
         if live.connection_generation != socket_generation:
             logger.info(
@@ -590,7 +650,7 @@ def create_router(
             )
             return
         ended_before_disconnect = live.ended
-        silence = silence_task
+        silence = live.silence_task
         if silence is not None and not silence.done() and silence is not asyncio.current_task():
             if live.silence_closing:
                 try:

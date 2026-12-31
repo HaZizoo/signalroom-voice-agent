@@ -29,8 +29,9 @@ from app.models import (
     SmsUpdatedData,
     ToolEnvelope,
     ToolError,
+    WarmHandoffBrief,
 )
-from app.pii import mask_phone_for_log, redact_phone_numbers
+from app.pii import mask_phone_for_log, redact_phone_numbers, tokenize_caller_id
 from app.state import SERVICE_SEEDS, AppState, iso_z, utcnow
 from app.twilio_client import TwilioGateway, TwilioGatewayError
 
@@ -150,6 +151,7 @@ class ToolRuntime:
     call_id: str
     caller_number: str | None = None
     call_sid: str | None = None
+    caller_hash_salt: str = ""
 
 
 def _error(code: str, message: str) -> ToolEnvelope:
@@ -480,13 +482,26 @@ async def _send_sms_summary(args: SendSmsSummaryArgs, runtime: ToolRuntime) -> T
 
 
 def _github_escalation_comment(
-    escalation: Escalation, handoff_phone_number: str | None = None
+    escalation: Escalation,
+    handoff_phone_number: str | None = None,
+    brief: WarmHandoffBrief | None = None,
 ) -> str:
     phone_line = (
         f"- **Handoff number:** {handoff_phone_number}\n"
         if handoff_phone_number
         else ""
     )
+    brief_lines = ""
+    if brief is not None:
+        actions = "; ".join(brief.actions_taken) if brief.actions_taken else "None recorded."
+        brief_lines = (
+            "### Warm handoff brief\n\n"
+            f"- **Incident:** {brief.incident_id or 'none'}\n"
+            f"- **Service:** {brief.service_name or 'unknown'}\n"
+            f"- **Caller handle:** {brief.caller_handle}\n"
+            f"- **Escalation target:** {brief.escalation_target}\n"
+            f"- **Actions taken:** {actions}\n\n"
+        )
     return (
         "### Human handoff requested\n\n"
         f"- **Reason:** {escalation.reason}\n"
@@ -495,7 +510,145 @@ def _github_escalation_comment(
         f"{phone_line}"
         f"- **Timestamp:** {iso_z(escalation.created_at)}\n\n"
         "**Handoff summary:**\n\n"
-        f"{escalation.summary}\n"
+        f"{escalation.summary}\n\n"
+        f"{brief_lines}"
+    )
+
+
+def _clip_brief_text(value: object, limit: int) -> str:
+    text = "" if value is None else redact_phone_numbers(str(value)).strip()
+    if len(text) <= limit:
+        return text
+    return text[: limit - 1].rstrip() + "…"
+
+
+def _describe_handoff_action(
+    name: str, args: dict[str, Any], result: dict[str, Any]
+) -> str | None:
+    service = _clip_brief_text(result.get("service_name") or args.get("service_name"), 64)
+    incident_id = _clip_brief_text(result.get("id") or result.get("incident_id"), 32)
+    status = _clip_brief_text(result.get("status"), 32)
+    if name == "run_service_diagnostic" and service:
+        return f"Ran live diagnostic on {service}" + (f" ({status})" if status else "")
+    if name == "create_or_update_incident" and incident_id:
+        return (
+            f"Recorded incident {incident_id}"
+            + (f" for {service}" if service else "")
+            + (f" ({status})" if status else "")
+        )
+    if name == "send_sms_summary" and incident_id:
+        return f"Sent SMS summary for incident {incident_id}"
+    if name == "rollback_service" and service:
+        if result.get("rolled_back"):
+            return f"Rolled back {service}"
+        return f"Queued rollback confirmation for {service}"
+    return None
+
+
+def _history_handoff_actions(history: list[dict[str, Any]]) -> list[str]:
+    tool_calls: dict[str, tuple[str, dict[str, Any]]] = {}
+    actions: list[str] = []
+    for message in history:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "assistant":
+            raw_calls = message.get("tool_calls")
+            if not isinstance(raw_calls, list):
+                continue
+            for call in raw_calls:
+                if not isinstance(call, dict):
+                    continue
+                call_id = call.get("id")
+                function = call.get("function")
+                if not isinstance(call_id, str) or not isinstance(function, dict):
+                    continue
+                name = function.get("name")
+                raw_args = function.get("arguments")
+                parsed_args: dict[str, Any] = {}
+                if isinstance(raw_args, str):
+                    try:
+                        loaded = json.loads(raw_args)
+                    except json.JSONDecodeError:
+                        loaded = None
+                    if isinstance(loaded, dict):
+                        parsed_args = loaded
+                if isinstance(name, str):
+                    tool_calls[call_id] = (name, parsed_args)
+            continue
+        if message.get("role") != "tool":
+            continue
+        call_id = message.get("tool_call_id")
+        if not isinstance(call_id, str):
+            continue
+        name, args = tool_calls.get(call_id, ("", {}))
+        try:
+            envelope = json.loads(str(message.get("content") or "{}"))
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(envelope, dict) or not envelope.get("ok"):
+            continue
+        result = envelope.get("result")
+        if not isinstance(result, dict):
+            continue
+        action = _describe_handoff_action(name, args, result)
+        if action:
+            actions.append(action)
+    return actions
+
+
+async def _resolve_handoff_service(
+    runtime: ToolRuntime, incident: Incident | None, reason: str, summary: str
+) -> str | None:
+    if incident is not None:
+        return incident.service_name
+    text = f"{reason} {summary}".lower()
+    mentioned = [name for name in KNOWN_SERVICE_NAMES if name in text]
+    if mentioned:
+        return mentioned[0]
+    services = await runtime.state.list_services()
+    faulted = [service.service_name for service in services if service.status != "healthy"]
+    return faulted[0] if faulted else None
+
+
+async def _build_warm_handoff_brief(
+    *,
+    runtime: ToolRuntime,
+    incident: Incident | None,
+    escalation: Escalation,
+    handoff_phone_number: str | None,
+    github_issue_number: int | None,
+) -> WarmHandoffBrief:
+    service_name = await _resolve_handoff_service(
+        runtime, incident, escalation.reason, escalation.summary
+    )
+    actions: list[str] = []
+    if runtime.call_sid:
+        live = await runtime.state.sessions.get(runtime.call_sid)
+        if live is not None:
+            actions.extend(_history_handoff_actions(live.history))
+    actions.append("Recorded warm handoff brief and notified the live dashboard")
+    if incident is not None:
+        actions.append(f"Linked incident {incident.id} for {incident.service_name}")
+    pending = runtime.state.get_pending_rollback(runtime.call_id)
+    if pending:
+        actions.append(f"Pending rollback awaiting confirmation on {pending}")
+    if github_issue_number is not None:
+        actions.append(f"Queued handoff note on GitHub issue #{github_issue_number}")
+    if handoff_phone_number:
+        actions.append("Routed escalation to the configured on-call handoff line")
+    deduped = list(dict.fromkeys(redact_phone_numbers(action) for action in actions))[:12]
+    target = (
+        "human on-call engineer via configured handoff line"
+        if handoff_phone_number
+        else "human on-call engineer"
+    )
+    return WarmHandoffBrief(
+        incident_id=escalation.incident_id,
+        service_name=service_name,
+        caller_handle=tokenize_caller_id(runtime.caller_number or "", runtime.caller_hash_salt),
+        summary=_clip_brief_text(escalation.summary or escalation.reason, 1000),
+        actions_taken=deduped,
+        escalation_target=target,
     )
 
 
@@ -546,6 +699,7 @@ async def _escalate_to_human(args: EscalateToHumanArgs, runtime: ToolRuntime) ->
 
     handoff_phone_number = getattr(runtime.state, "escalation_phone_number", None)
     github = getattr(runtime.state, "github", None)
+    issue_number: int | None = None
     if (
         incident is not None
         and incident.github_issue_number
@@ -553,7 +707,17 @@ async def _escalate_to_human(args: EscalateToHumanArgs, runtime: ToolRuntime) ->
         and getattr(github, "configured", False)
     ):
         issue_number = incident.github_issue_number
-        comment = _github_escalation_comment(escalation, handoff_phone_number)
+
+    brief = await _build_warm_handoff_brief(
+        runtime=runtime,
+        incident=incident,
+        escalation=escalation,
+        handoff_phone_number=handoff_phone_number,
+        github_issue_number=issue_number,
+    )
+
+    if incident is not None and issue_number is not None and github is not None:
+        comment = _github_escalation_comment(escalation, handoff_phone_number, brief)
         task = asyncio.create_task(
             _post_escalation_comment(github, incident.id, issue_number, comment),
             name=f"escalation-comment-{incident.id}-{issue_number}",
@@ -568,6 +732,7 @@ async def _escalate_to_human(args: EscalateToHumanArgs, runtime: ToolRuntime) ->
         reason=escalation.reason,
         summary=escalation.summary,
         handoff_phone_number=handoff_phone_number,
+        handoff_brief=brief,
         created_at=escalation.created_at,
     )
     return ToolEnvelope(ok=True, result=result.model_dump(mode="json"))
