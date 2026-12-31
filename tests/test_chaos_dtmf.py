@@ -1,4 +1,4 @@
-"""Week 2 tests: live fault registry, Chaos Switch, DTMF, silence, SMS, latency."""
+"""Chaos Switch, DTMF rollback, silence, two-way SMS, and latency tests."""
 
 from __future__ import annotations
 

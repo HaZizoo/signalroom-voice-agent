@@ -1,4 +1,4 @@
-"""Week 3 tests: ConversationRelay tuning, Twilio signatures, reconnect, escalation."""
+"""Telephony integration tests: ConversationRelay tuning, Twilio signatures, reconnect, escalation."""
 
 from __future__ import annotations
 

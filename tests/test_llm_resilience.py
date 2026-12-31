@@ -1,4 +1,4 @@
-"""Week 4 reliability tests: 429 resilience, fallback model, TTFT, deterministic summaries."""
+"""LLM resilience tests: 429 retries, fallback model, TTFT, deterministic summaries."""
 
 from __future__ import annotations
 

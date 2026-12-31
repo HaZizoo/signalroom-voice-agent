@@ -120,7 +120,11 @@ npm run build
 
 ![SignalRoom Ops Commander dashboard overview](docs/screenshots/dashboard-overview.png)
 
+*Ops Commander dashboard with live calls, transcript, tool activity, and the incident board.*
+
 ![GitHub issue sync shown in the SignalRoom incident board](docs/screenshots/github-issue-sync.png)
+
+*GitHub issue sync reflected in the SignalRoom incident board.*
 
 ## Environment Reference
 
